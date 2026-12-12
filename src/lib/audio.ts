@@ -1,4 +1,4 @@
-import { sound, SoundCueName } from '../utils/sound';
+import { sound, SoundCueName, AudioVerificationReport } from '../utils/sound';
 
 class AudioManager {
   get enabled() {
@@ -18,6 +18,10 @@ class AudioManager {
   play(name: SoundCueName, force = false) {
     void sound.play(name, { force });
   }
+  verifyAllAudioFiles(): Promise<AudioVerificationReport> {
+    return sound.verifyAllAudioFiles();
+  }
+
   playNav(force = false) { sound.playNav(force); }
   playTap(force = false) { sound.playTap(force); }
   playToggle(force = false) { sound.playToggle(force); }
@@ -38,3 +42,4 @@ class AudioManager {
 }
 
 export const audioManager = new AudioManager();
+export type { AudioVerificationReport };

@@ -25,7 +25,7 @@ export const PWAInstallButton: React.FC<{ className?: string }> = ({ className =
     <>
       <button
         onClick={handleClick}
-        className={`flex items-center gap-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 border border-emerald-500/30 px-3 py-1.5 text-xs font-semibold shadow-sm transition active:scale-95 ${className}`}
+        className={`ax-pressable flex items-center gap-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 border border-emerald-500/30 px-3 py-1.5 text-xs font-semibold shadow-sm ${className}`}
         title="Install Axion as an app"
       >
         <span className="material-symbols-outlined text-[16px]">
@@ -83,7 +83,7 @@ export const PWAInstallButton: React.FC<{ className?: string }> = ({ className =
 
             <button
               onClick={() => setShowGuide(false)}
-              className="mt-5 w-full rounded-xl bg-emerald-500 hover:bg-emerald-600 py-2.5 text-xs font-bold text-black transition"
+              className="ax-pressable mt-5 w-full rounded-xl bg-emerald-500 hover:bg-emerald-600 py-2.5 text-xs font-bold text-black"
             >
               Got It
             </button>

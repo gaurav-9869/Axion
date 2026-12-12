@@ -209,7 +209,7 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
   return (
     <div
       className={`w-full flex-1 min-h-0 flex flex-col gap-3 sm:gap-4 select-none ${
-        isMobile ? 'overflow-y-auto overscroll-contain pb-24' : 'h-full overflow-hidden'
+        isMobile ? 'ax-scroll-container overflow-y-auto overscroll-y-contain pb-24' : 'h-full overflow-hidden'
       }`}
     >
       {/* 1. OVERVIEW METRICS STRIP (Scrolls off naturally on phones; pinned on tablets/desktop) */}
@@ -474,7 +474,7 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
           className={
             isMobile
               ? 'p-3'
-              : 'flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 lg:p-5 pb-20'
+              : 'ax-scroll-container flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-4 lg:p-5 pb-20'
           }
         >
           {loading ? (

@@ -748,7 +748,7 @@ export default function App() {
               ? `flex-1 min-h-0 flex flex-col overflow-hidden min-w-0 ${
                   isMobile ? 'px-3 py-2.5' : isLandscape ? 'px-6 py-4' : 'px-4 py-3.5'
                 }`
-              : `flex-1 min-h-0 overflow-y-auto overscroll-contain min-w-0 ${
+              : `ax-scroll-container flex-1 min-h-0 overflow-y-auto overscroll-y-contain min-w-0 ${
                   isMobile ? 'px-3 py-3 pb-24' : isLandscape ? 'px-7 py-6 pb-24' : 'px-4 py-4 pb-24'
                 }`
           }

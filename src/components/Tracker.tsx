@@ -13,6 +13,7 @@ import { useSubjects } from '../context/SubjectContext';
 import { AxIcon } from './AxionIcons';
 import { sound } from '../utils/sound';
 import { useViewportProfile, useModalViewportGuard } from '../hooks/useViewportProfile';
+import { saveDailyPlan } from '../services/dbService';
 import {
   calculateTrackerMetrics,
   filterPlans,
@@ -95,6 +96,14 @@ export default function Tracker({
   const [searchQuery, setSearchQuery] = useState('');
   const [filterTab, setFilterTab] = useState<'all' | 'active' | 'done'>('all');
   const [exitingPlanIds, setExitingPlanIds] = useState<Record<string, boolean>>({});
+  const [completingPlanIds, setCompletingPlanIds] = useState<Record<string, boolean>>({});
+  const completeTimersRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    return () => {
+      Object.values(completeTimersRef.current).forEach(id => window.clearTimeout(id));
+    };
+  }, []);
 
   // Single Unified Expansion Modal State
   const [modalOpen, setModalOpen] = useState(false);
@@ -193,11 +202,73 @@ export default function Tracker({
     return calculateAdaptiveInterval(summary, SPACED_REPETITION_CONFIG, policy);
   }, [modalOpen, modalMode, logMode, logSubject, logChapter, logTopic, logActiveMins, logRetention, linkedPlanId, todayDateStr, loggedSessions, policyVersion]);
 
-  // Filtered Queue
+  // Filtered Queue split into Active and Completed sections (do NOT reorder mid-animation)
   const visiblePlans = useMemo(
     () => filterPlans(morningPlan, searchQuery, filterTab),
     [morningPlan, searchQuery, filterTab]
   );
+
+  const activeVisiblePlans = useMemo(
+    () =>
+      visiblePlans.filter(
+        item => item.status !== 'completed' || Boolean(completingPlanIds[item.id])
+      ),
+    [visiblePlans, completingPlanIds]
+  );
+
+  const completedVisiblePlans = useMemo(
+    () =>
+      visiblePlans.filter(
+        item => item.status === 'completed' && !completingPlanIds[item.id]
+      ),
+    [visiblePlans, completingPlanIds]
+  );
+
+  // Google Tasks-style completion: .is-completing animates 200ms strike + 300ms fade BEFORE moving to Completed at 320ms
+  const handleTogglePlanComplete = (item: PlanItem) => {
+    if (completeTimersRef.current[item.id]) {
+      window.clearTimeout(completeTimersRef.current[item.id]);
+      delete completeTimersRef.current[item.id];
+    }
+
+    const isCurrentlyCompleted = item.status === 'completed' || Boolean(completingPlanIds[item.id]);
+
+    if (!isCurrentlyCompleted) {
+      sound.playToggle();
+      setCompletingPlanIds(prev => ({ ...prev, [item.id]: true }));
+      completeTimersRef.current[item.id] = window.setTimeout(() => {
+        delete completeTimersRef.current[item.id];
+        const updatedPlan: PlanItem[] = morningPlan.map(p =>
+          p.id === item.id ? { ...p, status: 'completed' as const } : p
+        );
+        setMorningPlan(updatedPlan);
+        setCompletingPlanIds(prev => {
+          const next = { ...prev };
+          delete next[item.id];
+          return next;
+        });
+        void saveDailyPlan(todayDateStr, updatedPlan).catch(() => {});
+        if (updatedPlan.length > 0 && updatedPlan.every(p => p.status === 'completed')) {
+          sound.playMilestone();
+        }
+      }, 320);
+    } else {
+      sound.playToggle();
+      setCompletingPlanIds(prev => {
+        if (!prev[item.id]) return prev;
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      if (item.status === 'completed') {
+        const updatedPlan: PlanItem[] = morningPlan.map(p =>
+          p.id === item.id ? { ...p, status: 'pending' as const } : p
+        );
+        setMorningPlan(updatedPlan);
+        void saveDailyPlan(todayDateStr, updatedPlan).catch(() => {});
+      }
+    }
+  };
 
   // Open Plan Creation Modal via Floating (+) Button
   const openCreatePlanModal = () => {
@@ -392,7 +463,7 @@ export default function Tracker({
   return (
     <div
       className={`w-full flex-1 min-h-0 flex flex-col gap-3 sm:gap-4 select-none ${
-        isMobile ? 'overflow-y-auto overscroll-contain pb-24' : 'h-full overflow-hidden'
+        isMobile ? 'ax-scroll-container overflow-y-auto overscroll-y-contain pb-24' : 'h-full overflow-hidden'
       }`}
     >
       {/* 1. OVERVIEW METRICS STRIP */}
@@ -601,7 +672,7 @@ export default function Tracker({
           className={
             isMobile
               ? 'p-3'
-              : 'flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 lg:p-5 pb-20'
+              : 'ax-scroll-container flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-4 lg:p-5 pb-20'
           }
         >
           {visiblePlans.length === 0 ? (
@@ -619,10 +690,12 @@ export default function Tracker({
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-12 gap-3">
-              {visiblePlans.map(item => {
+            (() => {
+              const renderTaskRow = (item: PlanItem) => {
                 const subConfig = getSubjectConfig(item.subject);
+                const isCompleting = Boolean(completingPlanIds[item.id]);
                 const isDone = item.status === 'completed';
+                const isChecked = isDone || isCompleting;
                 const isExiting = Boolean(exitingPlanIds[item.id]);
                 const modeColor =
                   item.sessionType === 'Study'
@@ -636,36 +709,31 @@ export default function Tracker({
                     key={item.id}
                     className={`col-span-12 ax-task-row axion-surface-l2 p-3.5 sm:p-4 flex ${
                       isLandscape ? 'flex-row items-center' : 'flex-col'
-                    } justify-between gap-3 ${isDone ? 'opacity-55' : ''} ${
-                      isExiting ? 'ax-item-exit' : ''
-                    }`}
+                    } justify-between gap-3 ${
+                      isCompleting ? 'is-completing' : isDone ? 'is-completed' : ''
+                    } ${isExiting ? 'ax-item-exit' : ''}`}
                   >
-                    <div className="flex items-center gap-3 min-w-0">
-                      {/* Complete / Log Trigger Checkbox with >=44px touch area on mobile */}
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      {/* Isolated 22x22 High-Visibility Task Checkbox */}
                       <button
-                        onClick={() => {
-                          if (!isDone) openLogModalFromPlan(item, true);
-                        }}
-                        disabled={isDone}
-                        className={`ax-pressable rounded-lg border flex items-center justify-center shrink-0 cursor-pointer ${
-                          isMobile ? 'w-11 h-11 min-w-[44px] min-h-[44px]' : 'w-7 h-7'
-                        } ${
-                          isDone
-                            ? 'ax-checkbox-checked ax-accent-btn'
-                            : 'ax-well-chip hover:border-[var(--accent-primary)] text-transparent'
-                        }`}
-                        title={isDone ? 'Completed' : 'Log Session'}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={isChecked}
+                        data-checked={isChecked ? 'true' : 'false'}
+                        onClick={() => handleTogglePlanComplete(item)}
+                        className={`task-checkbox-btn ${isChecked ? 'is-checked' : ''}`}
+                        title={isChecked ? 'Mark Incomplete' : 'Mark Complete'}
                       >
                         <svg
-                          className={`w-4 h-4 ${isDone ? 'ax-checkbox-tick' : ''}`}
+                          className="w-3.5 h-3.5 pointer-events-none"
                           viewBox="0 0 24 24"
                           fill="none"
-                          stroke="currentColor"
+                          stroke="#ffffff"
                           strokeWidth="2.5"
                           strokeLinecap="round"
                           strokeLinejoin="round"
                         >
-                          <polyline points="20 6 9 17 4 12" />
+                          <polyline className="task-checkbox-tick" points="20 6 9 17 4 12" />
                         </svg>
                       </button>
 
@@ -715,12 +783,14 @@ export default function Tracker({
                           })()}
                         </div>
 
-                        <h3
-                          className={`ax-task-title text-sm font-semibold mt-1 truncate ${
-                            isDone ? 'line-through ax-text-muted' : 'ax-text'
-                          }`}
-                        >
-                          {item.topic}
+                        <h3 className="text-sm font-semibold mt-1 min-w-0">
+                          <span
+                            className={`ax-task-title-text truncate ${
+                              isChecked ? 'ax-text-muted' : 'ax-text'
+                            }`}
+                          >
+                            {item.topic}
+                          </span>
                         </h3>
                       </div>
                     </div>
@@ -739,7 +809,7 @@ export default function Tracker({
                         </div>
                       )}
 
-                      {!isDone && (
+                      {!isChecked && (
                         <button
                           onClick={() => openLogModalFromPlan(item)}
                           className={`ax-tap rounded-xl text-xs font-semibold border cursor-pointer flex items-center justify-center ${
@@ -767,8 +837,34 @@ export default function Tracker({
                     </div>
                   </div>
                 );
-              })}
-            </div>
+              };
+
+              return (
+                <div className="flex flex-col gap-4">
+                  {activeVisiblePlans.length > 0 && (
+                    <div className="grid grid-cols-12 gap-3">
+                      {activeVisiblePlans.map(renderTaskRow)}
+                    </div>
+                  )}
+
+                  {completedVisiblePlans.length > 0 && (
+                    <div className="flex flex-col gap-2.5">
+                      {filterTab === 'all' && (
+                        <div className="flex items-center gap-2.5 pt-1">
+                          <span className="text-[11px] font-mono font-semibold uppercase tracking-wider ax-text-muted">
+                            Completed ({completedVisiblePlans.length})
+                          </span>
+                          <div className="flex-1 h-px bg-[var(--border-glass-subtle)]" />
+                        </div>
+                      )}
+                      <div className="grid grid-cols-12 gap-3">
+                        {completedVisiblePlans.map(renderTaskRow)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()
           )}
         </div>
       </section>

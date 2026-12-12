@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { UserSettings, getLocalDateString } from '../types';
 import { useSubjects } from '../context/SubjectContext';
-import { audioManager } from '../lib/audio';
+import { audioManager, AudioVerificationReport } from '../lib/audio';
 import { sound } from '../utils/sound';
 import { AxIcon } from './AxionIcons';
 import { auth, onAuthStateChanged } from '../firebase';
@@ -181,6 +181,10 @@ export default function Settings({
   const [policy, setPolicy] = useState<IntervalSettings>(() => loadRevisionPolicy());
   const [isSuggesting, setIsSuggesting] = useState(false);
   const [suggestError, setSuggestError] = useState<string | null>(null);
+
+  // Audio Buffer Verification Badge State
+  const [isTestingAudio, setIsTestingAudio] = useState(false);
+  const [audioReport, setAudioReport] = useState<AudioVerificationReport | null>(null);
 
   const daysUntilExam = useMemo(
     () => getDaysUntilExam(policy.targetExamDate, todayStr),
@@ -457,6 +461,23 @@ export default function Settings({
     const clamped = Math.max(0, Math.min(100, percent)) / 100;
     audioManager.volume = clamped;
     setUserSettings(prev => ({ ...prev, soundVolume: clamped }));
+  };
+
+  // Verify all 7 audio files decoded into Web Audio buffers and log any missing path
+  const handleTestAllAudio = async () => {
+    if (isTestingAudio) return;
+    setIsTestingAudio(true);
+    try {
+      const report = await audioManager.verifyAllAudioFiles();
+      setAudioReport(report);
+      if (report.missing.length === 0) {
+        audioManager.playMilestone(true);
+      } else {
+        audioManager.playTap(true);
+      }
+    } finally {
+      setIsTestingAudio(false);
+    }
   };
 
   // Add Custom Subject
@@ -1198,11 +1219,21 @@ export default function Settings({
               />
             </div>
 
-            {/* Test Sounds Preview Row */}
+            {/* Test Sounds & File Load Verification Badge */}
             <div className="axion-surface-l2 p-4 flex flex-col gap-2.5">
-              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
-                Test Sounds
-              </span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                  Test Sounds
+                </span>
+                <button
+                  type="button"
+                  onClick={handleTestAllAudio}
+                  disabled={isTestingAudio}
+                  className="ax-pressable ax-accent-btn border px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {isTestingAudio ? 'Checking...' : 'Test Audio'}
+                </button>
+              </div>
               <div className="grid grid-cols-3 gap-2">
                 <button
                   type="button"
@@ -1226,6 +1257,33 @@ export default function Settings({
                   Milestone
                 </button>
               </div>
+
+              {audioReport && (
+                <div
+                  className={`mt-1 px-2.5 py-2 rounded-xl border text-[11px] font-mono leading-snug ${
+                    audioReport.missing.length === 0
+                      ? 'ax-accent-pill'
+                      : 'bg-rose-500/15 border-rose-500/35 ax-status-rose'
+                  }`}
+                >
+                  {audioReport.missing.length === 0 ? (
+                    <span>
+                      Audio OK: {audioReport.loaded.length}/{audioReport.total} files decoded
+                    </span>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      <span>
+                        Missing ({audioReport.missing.length}/{audioReport.total}):
+                      </span>
+                      {audioReport.missing.map(m => (
+                        <span key={m.cue} className="break-all opacity-90">
+                          • {m.path} ({m.reason})
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </section>

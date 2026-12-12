@@ -59,7 +59,7 @@ input, textarea, .markdown-body, [contenteditable="true"] {
   );
   background-size: cover;
   background-position: center;
-  transform: scale(1.02);
+  transform: scale3d(1.02, 1.02, 1);
   filter: brightness(var(--bg-brightness, 100%));
 }
 
@@ -72,7 +72,7 @@ input, textarea, .markdown-body, [contenteditable="true"] {
   pointer-events: none;
 }
 
-/* Level 1 (Window Shell & Dock): Live --panel-alpha and --glass-blur */
+/* Level 1 (Static Top-Level Window Shell & Sidebar/Bottom Dock): Live --panel-alpha and --glass-blur */
 .axion-surface-l1,
 .axion-dock-l1,
 .ios-glass-panel {
@@ -84,9 +84,6 @@ input, textarea, .markdown-body, [contenteditable="true"] {
   border: 1px solid var(--border-glass);
   color: var(--ink-primary);
   box-shadow: 0 18px 42px -14px rgba(0, 0, 0, 0.36);
-  transition:
-    border-color 160ms var(--ease-standard),
-    color 160ms var(--ease-standard);
 }
 
 /* Nested Level 1 sections inside an already blurred Level 1 shell must not re-apply backdrop-filter */
@@ -99,37 +96,22 @@ input, textarea, .markdown-body, [contenteditable="true"] {
   box-shadow: 0 8px 24px -10px rgba(0, 0, 0, 0.22);
 }
 
-/* Level 2 (Internal Cards / Rows): Dynamic alpha without competing background-color transitions */
+/* Level 2 (Repeating Cards / Rows inside Scrollable Lists): ZERO backdrop-filter for 120fps scrolling */
 .axion-surface-l2,
 .axion-card,
 .ax-card,
 .glass-card,
 .ios-glass-card-nested {
   background-color: rgba(var(--surface-l2-rgb), calc(var(--panel-alpha, 0.72) * 0.62));
-  -webkit-backdrop-filter: blur(var(--glass-blur, 24px));
-  backdrop-filter: blur(var(--glass-blur, 24px));
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   border-radius: 14px;
   border: 1px solid var(--border-glass-subtle);
   color: var(--ink-primary);
   box-shadow: 0 8px 24px -8px rgba(0, 0, 0, 0.24);
   transition:
-    transform 160ms var(--ease-standard),
-    border-color 160ms var(--ease-standard),
-    opacity 200ms var(--ease-standard);
-}
-
-.axion-surface-l1 .axion-surface-l2,
-.axion-surface-l1 .axion-card,
-.axion-surface-l1 .ax-card,
-.axion-surface-l1 .glass-card,
-.axion-surface-l1 .ios-glass-card-nested,
-.ax-window .axion-surface-l2,
-.ax-window .axion-card,
-.ax-window .ax-card,
-.ax-window .glass-card,
-.ax-window .ios-glass-card-nested {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .axion-surface-l2:hover,
@@ -141,7 +123,7 @@ input, textarea, .markdown-body, [contenteditable="true"] {
   border-color: var(--border-glass-hover);
 }
 
-/* Level 3 (Floating Capsules / Sticky Bars): Live blur & panel alpha */
+/* Level 3 (Static Floating Capsules & Sticky Bars): Live blur & panel alpha */
 .axion-capsule-l3 {
   background-color: rgba(var(--surface-l3-rgb), calc(var(--panel-alpha, 0.72) * 0.85 + 0.14));
   -webkit-backdrop-filter: blur(var(--glass-blur, 24px));
@@ -158,11 +140,6 @@ input, textarea, .markdown-body, [contenteditable="true"] {
   backdrop-filter: blur(var(--glass-blur, 24px));
   border: 1px solid var(--border-glass);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-}
-
-.axion-surface-l1 .ax-sticky-search-bar {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
 }
 
 /* Level 4 (Locked Overlays / Drawers / Modals): Real blur + dynamic alpha */
@@ -199,16 +176,22 @@ input, textarea, .markdown-body, [contenteditable="true"] {
   display: flex;
   flex-direction: column;
   touch-action: pan-y;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
 }
 
 .ax-locked-modal-body {
   flex: 1 1 0%;
   min-height: 0;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
+}
+
+/* Scrollable Container Vertical Overscroll Containment */
+.ax-scroll-container {
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 /* Recessed Input Wells & Metric Containers */
@@ -218,11 +201,6 @@ input, textarea, .markdown-body, [contenteditable="true"] {
   border: 1px solid var(--border-glass-subtle);
   border-radius: 12px;
   color: var(--ink-primary);
-  outline: none;
-  transition:
-    background-color 160ms var(--ease-standard),
-    border-color 160ms var(--ease-standard),
-    color 160ms var(--ease-standard);
 }
 
 .ios-glass-input::placeholder,
@@ -269,7 +247,6 @@ input[type="range"] {
   background: var(--slider-rail-bg);
   height: 8px;
   border-radius: 999px;
-  outline: none;
 }
 
 input[type="range"]::-webkit-slider-thumb {
@@ -281,11 +258,11 @@ input[type="range"]::-webkit-slider-thumb {
   background: var(--accent-primary, #10b981);
   border: 3px solid var(--slider-thumb-ring);
   cursor: pointer;
-  transition: transform 120ms var(--ease-standard);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 input[type="range"]::-webkit-slider-thumb:hover {
-  transform: scale(1.1);
+  transform: scale3d(1.1, 1.1, 1);
 }
 
 input[type="range"]::-moz-range-thumb {
@@ -295,7 +272,7 @@ input[type="range"]::-moz-range-thumb {
   background: var(--accent-primary, #10b981);
   border: 3px solid var(--slider-thumb-ring);
   cursor: pointer;
-  transition: transform 120ms var(--ease-standard);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Tabular Numerals Enforcement */

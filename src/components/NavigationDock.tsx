@@ -97,7 +97,7 @@ export default function NavigationDock({
 
   return (
     <aside
-      className={`flex static shrink-0 h-full z-[40] axion-dock-l1 flex-col justify-between select-none transition-[width,padding] duration-180 ease-[var(--ease-standard)] ${sidebarWidthClass}`}
+      className={`flex static shrink-0 h-full z-[40] axion-dock-l1 flex-col justify-between select-none ${sidebarWidthClass}`}
     >
       <div className="flex flex-col gap-5 w-full min-h-0">
         {/* Brand Header with Collapse / Expand Toggle (Landscape only) */}

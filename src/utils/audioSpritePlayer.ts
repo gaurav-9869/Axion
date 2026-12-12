@@ -1,100 +1,132 @@
-export type SoundCueName =
+export type SoundType =
   | 'milestone'
-  | 'log-save'
-  | 'modal-open'
-  | 'modal-close'
+  | 'logSave'
+  | 'modalOpen'
+  | 'modalClose'
   | 'toggle'
   | 'tap'
   | 'nav';
 
+export type SoundCueName =
+  | SoundType
+  | 'log-save'
+  | 'modal-open'
+  | 'modal-close';
+
 export interface AudioSliceSpec {
-  url: string;
+  file: string;
   start: number;
   end: number;
   relativeGain: number;
   fallback?: {
-    url: string;
+    file: string;
     start: number;
     end: number;
     relativeGain: number;
   };
 }
 
-export const AUDIO_SPRITE_SLICES: Record<SoundCueName, AudioSliceSpec> = {
+export interface AudioVerificationReport {
+  total: number;
+  loaded: string[];
+  missing: Array<{ cue: SoundType; path: string; reason: string }>;
+}
+
+function getBaseSoundUrl(file: string): string {
+  const base = ((import.meta as unknown as { env?: { BASE_URL?: string } })?.env?.BASE_URL || '/').replace(
+    /\/?$/,
+    '/'
+  );
+  return `${base}sounds/${file}`;
+}
+
+function getRelativeSoundUrl(file: string): string {
+  return `./sounds/${file}`;
+}
+
+export const AUDIO_SPRITE_SLICES: Record<SoundType, AudioSliceSpec> = {
   milestone: {
-    url: './sounds/milestone.mp3',
+    file: 'milestone.mp3',
     start: 0.0,
     end: 1.4,
     relativeGain: 1.0
   },
-  'log-save': {
-    url: './sounds/log-save.mp3',
+  logSave: {
+    file: 'log-save.mp3',
     start: 0.0,
     end: 0.9,
     relativeGain: 1.0
   },
-  'modal-open': {
-    url: './sounds/modal-open.mp3',
+  modalOpen: {
+    file: 'modal-open.mp3',
     start: 0.0,
     end: 0.6,
     relativeGain: 0.65
   },
-  'modal-close': {
-    url: './sounds/modal-close.mp3',
+  modalClose: {
+    file: 'modal-close.mp3',
     start: 0.2,
     end: 0.65,
     relativeGain: 0.45
   },
   toggle: {
-    url: './sounds/toggle.mp3',
+    file: 'toggle.mp3',
     start: 0.0,
     end: 0.35,
     relativeGain: 1.0
   },
   tap: {
-    url: './sounds/tap.mp3',
+    file: 'tap.mp3',
     start: 0.0,
     end: 0.3,
     relativeGain: 1.0
   },
   nav: {
-    url: './sounds/tap.mp3',
-    start: 2.2,
-    end: 2.5,
+    file: 'nav.mp3',
+    start: 0.0,
+    end: 0.75,
     relativeGain: 1.0,
     fallback: {
-      url: './sounds/nav.mp3',
-      start: 0.0,
-      end: 0.8,
+      file: 'tap.mp3',
+      start: 2.2,
+      end: 2.5,
       relativeGain: 1.0
     }
   }
 };
 
+function normalizeCueName(name: SoundCueName): SoundType {
+  switch (name) {
+    case 'log-save':
+      return 'logSave';
+    case 'modal-open':
+      return 'modalOpen';
+    case 'modal-close':
+      return 'modalClose';
+    default:
+      return name;
+  }
+}
+
 const FADE_OUT_SEC = 0.04; // 40ms exponential fade-out at end of every slice
-const INTERRUPT_FADE_SEC = 0.012; // 12ms de-click fade when preempting previous voice
 const DEFAULT_VOLUME = 0.45;
 const STORAGE_VOLUME_KEY = 'axion_sound_volume';
 const STORAGE_ENABLED_KEY = 'axion_ui_sounds';
 const LEGACY_DISABLED_KEY = 'axion_ui_sounds_disabled';
 
-interface ActiveWebAudioVoice {
-  source: AudioBufferSourceNode;
-  gain: GainNode;
-}
-
-interface ActiveHtmlVoice {
-  audio: HTMLAudioElement;
-  fadeTimer: number | null;
-  stopTimer: number | null;
+interface LoadResult {
+  buffer: AudioBuffer | null;
+  resolvedUrl: string;
+  error?: string;
 }
 
 export class AudioSpritePlayer {
   private ctx: AudioContext | null = null;
-  private bufferCache = new Map<string, Promise<AudioBuffer | null>>();
-  private activeWebVoice: ActiveWebAudioVoice | null = null;
-  private activeHtmlVoice: ActiveHtmlVoice | null = null;
-  private playGeneration = 0;
+  private masterGain: GainNode | null = null;
+  private decodedBuffers = new Map<string, AudioBuffer>();
+  private loadTasks = new Map<string, Promise<LoadResult>>();
+  private resolvedUrls = new Map<string, string>();
+  private loadErrors = new Map<string, string>();
   private hasPreloaded = false;
 
   public enabled: boolean = true;
@@ -102,7 +134,7 @@ export class AudioSpritePlayer {
 
   constructor() {
     this.hydrateFromStorage();
-    this.attachUnlockGesture();
+    this.attachFirstPointerDecode();
   }
 
   private hydrateFromStorage() {
@@ -126,29 +158,42 @@ export class AudioSpritePlayer {
     } catch {}
   }
 
-  private attachUnlockGesture() {
+  private attachFirstPointerDecode() {
     if (typeof window === 'undefined') return;
-    const onFirstGesture = () => {
-      this.ensureContext();
+    const onFirstPointerDown = () => {
+      const ctx = this.ensureContext();
+      if (ctx && ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
       if (!this.hasPreloaded) {
         this.hasPreloaded = true;
         void this.preloadAll();
       }
-      window.removeEventListener('pointerdown', onFirstGesture);
-      window.removeEventListener('keydown', onFirstGesture);
+      window.removeEventListener('pointerdown', onFirstPointerDown, true);
+      window.removeEventListener('keydown', onFirstPointerDown, true);
     };
-    window.addEventListener('pointerdown', onFirstGesture, { passive: true, once: true });
-    window.addEventListener('keydown', onFirstGesture, { passive: true, once: true });
+    window.addEventListener('pointerdown', onFirstPointerDown, { passive: true, capture: true });
+    window.addEventListener('keydown', onFirstPointerDown, { passive: true, capture: true });
   }
 
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     if (!this.ctx) {
       const AudioCtxClass =
-        window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtxClass) {
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtxClass) return null;
+      try {
+        this.ctx = new AudioCtxClass({ latencyHint: 'interactive' });
+      } catch {
         this.ctx = new AudioCtxClass();
       }
+    }
+    if (this.ctx && !this.masterGain) {
+      const master = this.ctx.createGain();
+      master.gain.setValueAtTime(this.enabled ? this.volume : 0, this.ctx.currentTime);
+      master.connect(this.ctx.destination);
+      this.masterGain = master;
     }
     if (this.ctx && this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
@@ -156,11 +201,21 @@ export class AudioSpritePlayer {
     return this.ctx;
   }
 
+  private syncMasterGain() {
+    if (!this.ctx || !this.masterGain) return;
+    const target = this.enabled ? this.volume : 0;
+    try {
+      const now = this.ctx.currentTime;
+      this.masterGain.gain.cancelScheduledValues(now);
+      this.masterGain.gain.setTargetAtTime(Math.max(0, Math.min(1, target)), now, 0.008);
+    } catch {
+      this.masterGain.gain.value = Math.max(0, Math.min(1, target));
+    }
+  }
+
   public setEnabled(val: boolean) {
     this.enabled = Boolean(val);
-    if (!this.enabled) {
-      this.stopActiveVoice();
-    }
+    this.syncMasterGain();
     try {
       localStorage.setItem(STORAGE_ENABLED_KEY, String(this.enabled));
       localStorage.setItem(LEGACY_DISABLED_KEY, String(!this.enabled));
@@ -170,9 +225,7 @@ export class AudioSpritePlayer {
   public setVolume(val: number) {
     const clamped = Math.max(0, Math.min(1, Number.isFinite(val) ? val : DEFAULT_VOLUME));
     this.volume = clamped;
-    if (clamped <= 0) {
-      this.stopActiveVoice();
-    }
+    this.syncMasterGain();
     try {
       localStorage.setItem(STORAGE_VOLUME_KEY, String(clamped));
     } catch {}
@@ -182,110 +235,150 @@ export class AudioSpritePlayer {
     return this.volume;
   }
 
-  private async loadBuffer(url: string): Promise<AudioBuffer | null> {
-    const existing = this.bufferCache.get(url);
-    if (existing) return existing;
-
-    const task = (async () => {
-      try {
-        const ctx = this.ensureContext();
-        if (!ctx) return null;
-        const response = await fetch(url);
-        if (!response.ok) return null;
-        const arrayBuffer = await response.arrayBuffer();
-        if (!arrayBuffer || arrayBuffer.byteLength === 0) return null;
-        return await ctx.decodeAudioData(arrayBuffer.slice(0));
-      } catch {
-        return null;
+  private async loadFileBuffer(file: string, forceRetry = false): Promise<LoadResult> {
+    if (!forceRetry) {
+      const cached = this.decodedBuffers.get(file);
+      if (cached) {
+        return { buffer: cached, resolvedUrl: this.resolvedUrls.get(file) || getBaseSoundUrl(file) };
       }
+      const existing = this.loadTasks.get(file);
+      if (existing) return existing;
+    }
+
+    const primaryUrl = getBaseSoundUrl(file);
+    const relativeUrl = getRelativeSoundUrl(file);
+    const candidateUrls = primaryUrl === relativeUrl ? [primaryUrl] : [primaryUrl, relativeUrl];
+
+    const task = (async (): Promise<LoadResult> => {
+      const ctx = this.ensureContext();
+      if (!ctx) {
+        this.loadErrors.set(file, 'Web Audio API unavailable');
+        return { buffer: null, resolvedUrl: primaryUrl, error: 'Web Audio API unavailable' };
+      }
+
+      let lastError = 'HTTP fetch failed';
+      for (const url of candidateUrls) {
+        try {
+          const response = await fetch(url);
+          if (!response.ok) {
+            lastError = `HTTP ${response.status}`;
+            continue;
+          }
+          const arrayBuffer = await response.arrayBuffer();
+          if (!arrayBuffer || arrayBuffer.byteLength === 0) {
+            lastError = 'Empty audio file';
+            continue;
+          }
+          const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+          this.decodedBuffers.set(file, decoded);
+          this.resolvedUrls.set(file, url);
+          this.loadErrors.delete(file);
+          return { buffer: decoded, resolvedUrl: url };
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : 'Decode failed';
+        }
+      }
+
+      this.loadErrors.set(file, lastError);
+      return { buffer: null, resolvedUrl: primaryUrl, error: lastError };
     })();
 
-    this.bufferCache.set(url, task);
-    return task;
+    this.loadTasks.set(file, task);
+    const result = await task;
+    if (!result.buffer) {
+      // Allow retrying on next verification / trigger if network recovered
+      this.loadTasks.delete(file);
+    }
+    return result;
   }
 
   public async preloadAll(): Promise<void> {
-    const urls = new Set<string>();
+    const files = new Set<string>();
     Object.values(AUDIO_SPRITE_SLICES).forEach(spec => {
-      urls.add(spec.url);
-      if (spec.fallback) urls.add(spec.fallback.url);
+      files.add(spec.file);
+      if (spec.fallback) files.add(spec.fallback.file);
     });
-    await Promise.all(Array.from(urls).map(url => this.loadBuffer(url)));
+    await Promise.all(Array.from(files).map(file => this.loadFileBuffer(file)));
   }
 
-  public stopActiveVoice() {
-    if (this.activeWebVoice && this.ctx) {
-      const { source, gain } = this.activeWebVoice;
-      this.activeWebVoice = null;
+  /**
+   * Verifies all 7 uploaded audio files load and decode cleanly; reports any missing file paths.
+   */
+  public async verifyAllAudioFiles(): Promise<AudioVerificationReport> {
+    const ctx = this.ensureContext();
+    if (ctx && ctx.state === 'suspended') {
       try {
-        const now = this.ctx.currentTime;
-        const currentVal = Math.max(0.0001, gain.gain.value);
-        gain.gain.cancelScheduledValues(now);
-        gain.gain.setValueAtTime(currentVal, now);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + INTERRUPT_FADE_SEC);
-        source.stop(now + INTERRUPT_FADE_SEC + 0.005);
-      } catch {
-        try {
-          source.stop();
-        } catch {}
-      }
-    }
-
-    if (this.activeHtmlVoice) {
-      const { audio, fadeTimer, stopTimer } = this.activeHtmlVoice;
-      this.activeHtmlVoice = null;
-      if (fadeTimer !== null) window.clearInterval(fadeTimer);
-      if (stopTimer !== null) window.clearTimeout(stopTimer);
-      try {
-        audio.pause();
-        audio.currentTime = 0;
+        await ctx.resume();
       } catch {}
     }
+
+    const entries = Object.entries(AUDIO_SPRITE_SLICES) as Array<[SoundType, AudioSliceSpec]>;
+    const loaded: string[] = [];
+    const missing: Array<{ cue: SoundType; path: string; reason: string }> = [];
+
+    await Promise.all(
+      entries.map(async ([cue, spec]) => {
+        const res = await this.loadFileBuffer(spec.file, !this.decodedBuffers.has(spec.file));
+        if (res.buffer) {
+          loaded.push(res.resolvedUrl);
+        } else {
+          missing.push({
+            cue,
+            path: res.resolvedUrl,
+            reason: res.error || 'Not found'
+          });
+        }
+      })
+    );
+
+    return {
+      total: entries.length,
+      loaded,
+      missing
+    };
   }
 
   public async play(name: SoundCueName, options?: { force?: boolean }): Promise<void> {
-    if ((!this.enabled && !options?.force) || this.volume <= 0.001) return;
+    const force = Boolean(options?.force);
+    if ((!this.enabled && !force) || this.volume <= 0.001) return;
 
-    const spec = AUDIO_SPRITE_SLICES[name];
+    const key = normalizeCueName(name);
+    const spec = AUDIO_SPRITE_SLICES[key];
     if (!spec) return;
-
-    const generation = ++this.playGeneration;
-    this.stopActiveVoice();
 
     const ctx = this.ensureContext();
     if (ctx) {
       if (ctx.state === 'suspended') {
-        try {
-          await ctx.resume();
-        } catch {}
+        ctx.resume().catch(() => {});
       }
 
-      let targetUrl = spec.url;
+      // Fast synchronous path if already decoded in memory
+      const cachedPrimary = this.decodedBuffers.get(spec.file);
+      if (cachedPrimary && cachedPrimary.duration > spec.start + 0.02) {
+        this.playWebAudioSlice(ctx, cachedPrimary, spec.start, spec.end, spec.relativeGain, force);
+        return;
+      }
+
+      let res = await this.loadFileBuffer(spec.file);
       let start = spec.start;
       let end = spec.end;
       let relativeGain = spec.relativeGain;
 
-      let buffer = await this.loadBuffer(targetUrl);
-      if ((!buffer || buffer.duration <= start + 0.03) && spec.fallback) {
-        targetUrl = spec.fallback.url;
+      if ((!res.buffer || res.buffer.duration <= start + 0.02) && spec.fallback) {
+        res = await this.loadFileBuffer(spec.fallback.file);
         start = spec.fallback.start;
         end = spec.fallback.end;
         relativeGain = spec.fallback.relativeGain;
-        buffer = await this.loadBuffer(targetUrl);
       }
 
-      // Abort if another sound was triggered while decoding
-      if (generation !== this.playGeneration) return;
-
-      if (buffer && buffer.duration > start + 0.02) {
-        this.playWebAudioSlice(ctx, buffer, start, end, relativeGain);
+      if (res.buffer && res.buffer.duration > start + 0.02) {
+        this.playWebAudioSlice(ctx, res.buffer, start, end, relativeGain, force);
         return;
       }
     }
 
-    // Fallback to controlled HTMLAudioElement with 40ms fade-out
-    if (generation !== this.playGeneration) return;
-    this.playHtmlAudioFallback(spec.fallback && spec.start > 0 ? spec.fallback : spec);
+    // Fallback to HTMLAudioElement if Web Audio decoding is unavailable
+    this.playHtmlAudioFallback(spec);
   }
 
   private playWebAudioSlice(
@@ -293,21 +386,32 @@ export class AudioSpritePlayer {
     buffer: AudioBuffer,
     start: number,
     end: number,
-    relativeGain: number
+    relativeGain: number,
+    force = false
   ) {
+    if (!this.masterGain) return;
     try {
+      const now = ctx.currentTime;
       const clampedStart = Math.max(0, Math.min(start, Math.max(0, buffer.duration - 0.02)));
       const clampedEnd = Math.min(end, buffer.duration);
       const duration = Math.max(0.05, clampedEnd - clampedStart);
       const fadeDuration = Math.min(FADE_OUT_SEC, duration * 0.45);
-      const peakGain = Math.max(0.0001, Math.min(1.0, this.volume * relativeGain));
+      const attackSec = Math.min(0.006, duration * 0.15);
+
+      const destNode: AudioNode = force && !this.enabled ? ctx.destination : this.masterGain;
+      const peakGain =
+        force && !this.enabled
+          ? Math.max(0.0001, Math.min(1.0, this.volume * relativeGain))
+          : Math.max(0.0001, Math.min(1.0, relativeGain));
+
+      if (!force || this.enabled) {
+        this.masterGain.gain.setValueAtTime(this.volume, now);
+      }
 
       const source = ctx.createBufferSource();
       source.buffer = buffer;
 
       const gain = ctx.createGain();
-      const now = ctx.currentTime;
-      const attackSec = Math.min(0.004, duration * 0.1);
       const fadeStartAt = now + Math.max(attackSec, duration - fadeDuration);
       const sliceEndAt = now + duration;
 
@@ -317,15 +421,9 @@ export class AudioSpritePlayer {
       gain.gain.exponentialRampToValueAtTime(0.0001, sliceEndAt);
 
       source.connect(gain);
-      gain.connect(ctx.destination);
-
-      const voice: ActiveWebAudioVoice = { source, gain };
-      this.activeWebVoice = voice;
+      gain.connect(destNode);
 
       source.onended = () => {
-        if (this.activeWebVoice === voice) {
-          this.activeWebVoice = null;
-        }
         try {
           source.disconnect();
           gain.disconnect();
@@ -337,57 +435,35 @@ export class AudioSpritePlayer {
     } catch {}
   }
 
-  private playHtmlAudioFallback(slice: {
-    url: string;
-    start: number;
-    end: number;
-    relativeGain: number;
-  }) {
+  private playHtmlAudioFallback(spec: AudioSliceSpec) {
     if (typeof Audio === 'undefined') return;
     try {
-      const audio = new Audio(slice.url);
-      const durationMs = Math.max(60, (slice.end - slice.start) * 1000);
+      const url = this.resolvedUrls.get(spec.file) || getBaseSoundUrl(spec.file);
+      const audio = new Audio(url);
+      const durationMs = Math.max(60, (spec.end - spec.start) * 1000);
       const fadeMs = Math.min(40, durationMs * 0.45);
-      const peakVolume = Math.max(0, Math.min(1, this.volume * slice.relativeGain));
+      const peakVolume = Math.max(0, Math.min(1, this.volume * spec.relativeGain));
 
       audio.volume = peakVolume;
-      audio.currentTime = slice.start;
+      audio.currentTime = spec.start;
 
-      const voice: ActiveHtmlVoice = {
-        audio,
-        fadeTimer: null,
-        stopTimer: null
-      };
-      this.activeHtmlVoice = voice;
-
-      const beginTimers = () => {
-        if (this.activeHtmlVoice !== voice) return;
+      audio.play().then(() => {
         const fadeDelay = Math.max(0, durationMs - fadeMs);
-        voice.stopTimer = window.setTimeout(() => {
+        window.setTimeout(() => {
           const steps = 4;
           const stepMs = Math.max(8, fadeMs / steps);
           let step = 0;
-          voice.fadeTimer = window.setInterval(() => {
+          const fadeTimer = window.setInterval(() => {
             step++;
             const ratio = Math.max(0, 1 - step / steps);
-            // Approximate exponential decay curve
             audio.volume = peakVolume * ratio * ratio;
             if (step >= steps) {
-              if (voice.fadeTimer !== null) window.clearInterval(voice.fadeTimer);
+              window.clearInterval(fadeTimer);
               audio.pause();
-              if (this.activeHtmlVoice === voice) {
-                this.activeHtmlVoice = null;
-              }
             }
           }, stepMs);
         }, fadeDelay);
-      };
-
-      audio.play().then(beginTimers).catch(() => {
-        if (this.activeHtmlVoice === voice) {
-          this.activeHtmlVoice = null;
-        }
-      });
+      }).catch(() => {});
     } catch {}
   }
 
@@ -397,15 +473,15 @@ export class AudioSpritePlayer {
   }
 
   public playLogSave(force = false) {
-    void this.play('log-save', { force });
+    void this.play('logSave', { force });
   }
 
   public playModalOpen(force = false) {
-    void this.play('modal-open', { force });
+    void this.play('modalOpen', { force });
   }
 
   public playModalClose(force = false) {
-    void this.play('modal-close', { force });
+    void this.play('modalClose', { force });
   }
 
   public playToggle(force = false) {
@@ -420,7 +496,7 @@ export class AudioSpritePlayer {
     void this.play('nav', { force });
   }
 
-  // Legacy Compatibility Aliases mapped cleanly onto the 7 sprite slices
+  // Legacy Compatibility Aliases
   public playClick() {
     this.playTap();
   }

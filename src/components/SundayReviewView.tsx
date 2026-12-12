@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { LogItem } from '../types';
 import { useSubjects } from '../context/SubjectContext';
 import { saveStudyLog, saveWeeklyReflection, getWeeklyReflections } from '../services/dbService';
@@ -36,8 +36,16 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
     return DEFAULT_GOAL_DIRECTIVES;
   });
   const [exitingGoalIds, setExitingGoalIds] = useState<Record<string, boolean>>({});
+  const [completingGoalIds, setCompletingGoalIds] = useState<Record<string, boolean>>({});
+  const completeTimersRef = useRef<Record<string, number>>({});
   const [newGoalTitle, setNewGoalTitle] = useState('');
   const [newGoalSubject, setNewGoalSubject] = useState(() => subjects[0]?.id || 'bio');
+
+  useEffect(() => {
+    return () => {
+      Object.values(completeTimersRef.current).forEach(id => window.clearTimeout(id));
+    };
+  }, []);
 
   const [whatWentWell, setWhatWentWell] = useState('');
   const [conceptualGaps, setConceptualGaps] = useState('');
@@ -94,14 +102,48 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
 
   const handleToggleGoalItem = (id: string) => {
     const target = goalItems.find(g => g.id === id);
-    const becomingDone = target ? !target.done : false;
-    const updated = goalItems.map(g => (g.id === id ? { ...g, done: !g.done } : g));
-    saveGoalsToLocal(updated);
-    const allCompleted = updated.length > 0 && updated.every(g => g.done);
-    if (becomingDone && allCompleted) {
-      audioManager.playMilestone();
+    if (!target) return;
+
+    if (completeTimersRef.current[id]) {
+      window.clearTimeout(completeTimersRef.current[id]);
+      delete completeTimersRef.current[id];
+    }
+
+    const isCurrentlyCompleted = target.done || Boolean(completingGoalIds[id]);
+
+    if (!isCurrentlyCompleted) {
+      audioManager.playToggle();
+      setCompletingGoalIds(prev => ({ ...prev, [id]: true }));
+      completeTimersRef.current[id] = window.setTimeout(() => {
+        delete completeTimersRef.current[id];
+        setGoalItems(prev => {
+          const updated = prev.map(g => (g.id === id ? { ...g, done: true } : g));
+          try {
+            localStorage.setItem('axion_goal_directives', JSON.stringify(updated));
+          } catch {}
+          if (updated.length > 0 && updated.every(g => g.done)) {
+            audioManager.playMilestone();
+          }
+          return updated;
+        });
+        setCompletingGoalIds(prev => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }, 320);
     } else {
       audioManager.playToggle();
+      setCompletingGoalIds(prev => {
+        if (!prev[id]) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      if (target.done) {
+        const updated = goalItems.map(g => (g.id === id ? { ...g, done: false } : g));
+        saveGoalsToLocal(updated);
+      }
     }
   };
 
@@ -171,7 +213,95 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
     }
   };
 
-  const completedGoalsCount = goalItems.filter(g => g.done).length;
+  const completedGoalsCount = goalItems.filter(g => g.done || Boolean(completingGoalIds[g.id])).length;
+  const activeGoalItems = useMemo(
+    () => goalItems.filter(g => !g.done || Boolean(completingGoalIds[g.id])),
+    [goalItems, completingGoalIds]
+  );
+  const completedGoalItems = useMemo(
+    () => goalItems.filter(g => g.done && !completingGoalIds[g.id]),
+    [goalItems, completingGoalIds]
+  );
+
+  const renderGoalRow = (item: GoalChecklistItem) => {
+    const conf = getSubjectConfig(item.subject);
+    const isExiting = Boolean(exitingGoalIds[item.id]);
+    const isCompleting = Boolean(completingGoalIds[item.id]);
+    const isChecked = item.done || isCompleting;
+    return (
+      <div
+        key={item.id}
+        onClick={() => handleToggleGoalItem(item.id)}
+        className={`ax-task-row glass-inner-well px-4 py-3 rounded-2xl flex items-center justify-between gap-3 cursor-pointer ${
+          isExiting ? 'ax-item-exit' : ''
+        } ${
+          isCompleting
+            ? 'is-completing'
+            : item.done
+            ? 'is-completed'
+            : 'hover:border-[var(--border-glass-hover)]'
+        }`}
+      >
+        <div className="flex items-center gap-3.5 min-w-0 flex-1">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={isChecked}
+            data-checked={isChecked ? 'true' : 'false'}
+            onClick={e => {
+              e.stopPropagation();
+              handleToggleGoalItem(item.id);
+            }}
+            className={`task-checkbox-btn ${isChecked ? 'is-checked' : ''}`}
+            title={isChecked ? 'Mark Incomplete' : 'Mark Complete'}
+          >
+            <svg
+              className="w-3.5 h-3.5 pointer-events-none"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="#ffffff"
+              strokeWidth="2.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <polyline className="task-checkbox-tick" points="20 6 9 17 4 12" />
+            </svg>
+          </button>
+          <span
+            className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded border shrink-0"
+            style={{
+              color: conf.color,
+              backgroundColor: `${conf.color}18`,
+              borderColor: `${conf.color}38`
+            }}
+          >
+            {conf.name}
+          </span>
+          <span className="text-xs sm:text-sm font-medium min-w-0">
+            <span
+              className={`ax-task-title-text truncate ${
+                isChecked ? 'ax-text-muted' : 'ax-text'
+              }`}
+            >
+              {item.title}
+            </span>
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={e => {
+            e.stopPropagation();
+            handleDeleteGoalItem(item.id);
+          }}
+          className="ax-text-muted hover:ax-status-rose p-1 cursor-pointer shrink-0"
+          title="Delete"
+        >
+          <AxIcon name="delete" className="ax-icon" />
+        </button>
+      </div>
+    );
+  };
 
   return (
     <div className="flex flex-col gap-6 w-full ax-text">
@@ -187,65 +317,24 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
           </span>
         </div>
 
-        <div className="flex flex-col gap-2">
-          {goalItems.map(item => {
-            const conf = getSubjectConfig(item.subject);
-            const isExiting = Boolean(exitingGoalIds[item.id]);
-            return (
-              <div
-                key={item.id}
-                onClick={() => handleToggleGoalItem(item.id)}
-                className={`ax-task-row glass-inner-well px-4 py-3 rounded-2xl flex items-center justify-between gap-3 cursor-pointer ${
-                  isExiting ? 'ax-item-exit' : ''
-                } ${
-                  item.done
-                    ? 'opacity-55'
-                    : 'hover:border-[var(--border-glass-hover)]'
-                }`}
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div
-                    className={`ax-pressable w-5 h-5 rounded-md flex items-center justify-center border shrink-0 ${
-                      item.done
-                        ? 'ax-checkbox-checked ax-accent-btn'
-                        : 'ax-border-glass ax-well-chip'
-                    }`}
-                  >
-                    {item.done && <AxIcon name="tick" className="w-3.5 h-3.5 ax-checkbox-tick" />}
-                  </div>
-                  <span
-                    className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded border shrink-0"
-                    style={{
-                      color: conf.color,
-                      backgroundColor: `${conf.color}18`,
-                      borderColor: `${conf.color}38`
-                    }}
-                  >
-                    {conf.name}
-                  </span>
-                  <span
-                    className={`ax-task-title text-xs sm:text-sm font-medium truncate ${
-                      item.done ? 'line-through ax-text-muted' : 'ax-text'
-                    }`}
-                  >
-                    {item.title}
-                  </span>
-                </div>
+        <div className="flex flex-col gap-3">
+          {activeGoalItems.length > 0 && (
+            <div className="flex flex-col gap-2">
+              {activeGoalItems.map(renderGoalRow)}
+            </div>
+          )}
 
-                <button
-                  type="button"
-                  onClick={e => {
-                    e.stopPropagation();
-                    handleDeleteGoalItem(item.id);
-                  }}
-                  className="ax-text-muted hover:ax-status-rose p-1 cursor-pointer shrink-0"
-                  title="Delete"
-                >
-                  <AxIcon name="delete" className="ax-icon" />
-                </button>
+          {completedGoalItems.length > 0 && (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center gap-2.5 pt-1">
+                <span className="text-[11px] font-mono font-semibold uppercase tracking-wider ax-text-muted">
+                  Completed ({completedGoalItems.length})
+                </span>
+                <div className="flex-1 h-px bg-[var(--border-glass-subtle)]" />
               </div>
-            );
-          })}
+              {completedGoalItems.map(renderGoalRow)}
+            </div>
+          )}
         </div>
 
         <form onSubmit={handleAddGoalItem} className="flex flex-col sm:flex-row gap-2.5 pt-1">

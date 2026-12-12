@@ -441,7 +441,7 @@ export default function Revision({
   return (
     <div
       className={`w-full flex-1 min-h-0 flex flex-col select-none ${
-        isMobile ? 'overflow-y-auto overscroll-contain pb-24' : 'h-full overflow-hidden'
+        isMobile ? 'ax-scroll-container overflow-y-auto overscroll-y-contain pb-24' : 'h-full overflow-hidden'
       }`}
     >
       {/* WORKSPACE LAYOUT:
@@ -678,7 +678,7 @@ export default function Revision({
             className={
               isMobile
                 ? 'p-3 flex flex-col gap-3'
-                : 'flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col gap-3 p-4 lg:p-5 pb-20'
+                : 'ax-scroll-container flex-1 min-h-0 overflow-y-auto overscroll-y-contain flex flex-col gap-3 p-4 lg:p-5 pb-20'
             }
           >
             {filteredGroups.length === 0 ? (
@@ -727,19 +727,24 @@ export default function Revision({
                       <div className="flex items-center gap-2 flex-wrap min-w-0">
                         <button
                           type="button"
+                          role="checkbox"
+                          aria-checked={isCheckedForMerge}
+                          data-checked={isCheckedForMerge ? 'true' : 'false'}
                           onClick={e => toggleSelectForMerge(group.key, e)}
-                          className={`ax-pressable rounded-md border flex items-center justify-center shrink-0 cursor-pointer ${
-                            isMobile ? 'w-10 h-10 min-w-[44px] min-h-[44px]' : 'w-6 h-6'
-                          } ${
-                            isCheckedForMerge
-                              ? 'ax-checkbox-checked ax-accent-btn'
-                              : 'ax-well-chip'
-                          }`}
+                          className={`task-checkbox-btn ${isCheckedForMerge ? 'is-checked' : ''}`}
                           title="Select to Merge"
                         >
-                          {isCheckedForMerge && (
-                            <AxIcon name="tick" className="w-3.5 h-3.5" />
-                          )}
+                          <svg
+                            className="w-3.5 h-3.5 pointer-events-none"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="#ffffff"
+                            strokeWidth="2.5"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <polyline className="task-checkbox-tick" points="20 6 9 17 4 12" />
+                          </svg>
                         </button>
 
                         <span
@@ -864,7 +869,7 @@ export default function Revision({
               )}
             </div>
 
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 pb-20">
+            <div className="ax-scroll-container flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-5 pb-20">
               {renderDetailsInspectorBody()}
             </div>
           </aside>
