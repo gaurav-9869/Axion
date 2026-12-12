@@ -7,8 +7,6 @@ import {
   dynamicSubjects, 
   getLocalDateString, 
   getTotalStudyTime, 
-  getFocusScore, 
-  calculateNextReviewDate,
   deduplicateLogs,
   ShortcutItem,
   normalizeLogRecord
@@ -23,17 +21,20 @@ import {
   deleteDailyPlanItem,
   getShortcuts as dbGetShortcuts,
   deleteShortcut as dbDeleteShortcut,
-  showToast
+  cleanUndefined
 } from './dbService';
 import { addChatShortcut } from './shortcutService';
-import { parseNaturalDate, parseDateRange, formatDate } from '../utils/dateParser';
+import { parseNaturalDate, formatDate } from '../utils/dateParser';
 import { 
   generateAdaptiveRecommendations, 
   buildTopicHistories, 
   calculateAdaptiveInterval, 
   generateTopicKey,
+  SPACED_REPETITION_CONFIG,
   RevisionRecommendation 
 } from '../lib/revision/revisionEngine';
+import { getIntervalSettings } from './settingsService';
+import { auth, db, doc, setDoc } from '../firebase';
 
 // ── Types ─────────────────────────────────────────────────────────────
 
@@ -153,7 +154,7 @@ export function normalizeSubjectKey(inputSubject: string | undefined): SubjectKe
  * Queries sessions with comprehensive filter capabilities
  */
 export async function querySessions(filters: SessionQueryFilters = {}): Promise<LogItem[]> {
-  const rawLogs = await getStudyLogs(500);
+  const rawLogs = await getStudyLogs(1000);
   const allLogs = deduplicateLogs(rawLogs);
 
   let targetStartDate = filters.startDate;
@@ -407,7 +408,7 @@ export async function createStudySession(input: CreateSessionInput): Promise<{ s
       }
     }
 
-    const existingLogs = await getStudyLogs(300);
+    const existingLogs = await getStudyLogs(1000);
     let targetId = nanoid();
     let isUpdate = false;
 
@@ -427,6 +428,29 @@ export async function createStudySession(input: CreateSessionInput): Promise<{ s
         ? Math.max(0, input.questionsAttempted)
         : mcqVal;
 
+    const isExercise = sessionType === 'Exercise';
+
+    // Strictly match existing parent chapter/topic (trim + case-insensitive) to avoid duplicate entries
+    const cleanSubLower = subject.trim().toLowerCase();
+    const cleanChapLower = resolvedChapter.trim().replace(/\s+/g, ' ').toLowerCase();
+    const cleanTopicLower = resolvedTopic.trim().replace(/\s+/g, ' ').toLowerCase();
+    const matchedParentLog = !isExercise
+      ? existingLogs.find(l => {
+          if (!l || l.sessionType === 'Exercise' || (l.subject || '').trim().toLowerCase() !== cleanSubLower) return false;
+          const lTopic = (l.topic || '').trim().replace(/\s+/g, ' ').toLowerCase();
+          const lChap = (l.chapter || '').trim().replace(/\s+/g, ' ').toLowerCase();
+          return (
+            (cleanTopicLower && (lTopic === cleanTopicLower || lChap === cleanTopicLower)) ||
+            (cleanChapLower && (lChap === cleanChapLower || lTopic === cleanChapLower))
+          );
+        })
+      : undefined;
+
+    const canonicalChapter = matchedParentLog?.chapter?.trim() || resolvedChapter.trim().replace(/\s+/g, ' ');
+    const canonicalTopic = matchedParentLog?.topic?.trim() || resolvedTopic.trim().replace(/\s+/g, ' ');
+    const resolvedRetention =
+      input.retentionScore !== undefined ? Math.min(10, Math.max(1, input.retentionScore)) : 5;
+
     const rawLogRecord: LogItem = {
       id: targetId,
       planId: resolvedPlanId,
@@ -435,10 +459,10 @@ export async function createStudySession(input: CreateSessionInput): Promise<{ s
       timestamp,
       subject,
       subject_lower: subject.toLowerCase(),
-      chapter: resolvedChapter,
-      chapter_lower: resolvedChapter.toLowerCase(),
-      topic: resolvedTopic,
-      topic_lower: resolvedTopic.toLowerCase(),
+      chapter: canonicalChapter,
+      chapter_lower: canonicalChapter.toLowerCase(),
+      topic: canonicalTopic,
+      topic_lower: canonicalTopic.toLowerCase(),
       sessionType,
       activeMins: studyMinutes,
       practiceMins: practiceMinutes > 0 ? practiceMinutes : undefined,
@@ -450,7 +474,7 @@ export async function createStudySession(input: CreateSessionInput): Promise<{ s
       distractionMins,
       recoveryMins,
       errors: input.errors !== undefined ? Math.max(0, input.errors) : undefined,
-      retentionScore: input.retentionScore !== undefined ? Math.min(10, Math.max(1, input.retentionScore)) : 5,
+      retentionScore: isExercise ? undefined : resolvedRetention,
       mcqCount: mcqVal,
       questionsAttempted: questionsVal,
       startPage: input.startPage,
@@ -461,7 +485,45 @@ export async function createStudySession(input: CreateSessionInput): Promise<{ s
     };
 
     const logRecord = normalizeLogRecord(rawLogRecord);
-    logRecord.nextReviewDate = calculateNextReviewDate(logRecord, existingLogs);
+
+    if (!isExercise) {
+      const policy = getIntervalSettings();
+      const filteredExisting = existingLogs.filter(l => l.id !== logRecord.id);
+      const replayHistories = buildTopicHistories([...filteredExisting, logRecord], policy);
+      const topicKey = generateTopicKey(logRecord.subject, logRecord.topic, logRecord.chapter);
+      const summary = replayHistories.get(topicKey);
+      if (summary) {
+        const adaptive = calculateAdaptiveInterval(summary, SPACED_REPETITION_CONFIG, policy);
+        logRecord.revisionStage = adaptive.stageIndex;
+        logRecord.nextReviewDate = adaptive.dueDate;
+
+        const uid = auth.currentUser?.uid;
+        if (uid && summary.topicKey) {
+          const safeQueueId = summary.topicKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+          if (safeQueueId) {
+            setDoc(
+              doc(db, 'users', uid, 'revisionQueue', safeQueueId),
+              cleanUndefined({
+                id: safeQueueId,
+                topicKey: summary.topicKey,
+                subject: logRecord.subject,
+                chapter: logRecord.chapter || logRecord.topic,
+                topic: logRecord.topic,
+                stageIndex: adaptive.stageIndex,
+                intervalDays: adaptive.intervalDays,
+                lastRetentionScore: resolvedRetention,
+                dueDate: adaptive.dueDate,
+                updatedAt: Date.now()
+              }),
+              { merge: true }
+            ).catch(() => {});
+          }
+        }
+      }
+    } else {
+      logRecord.revisionStage = undefined;
+      logRecord.nextReviewDate = undefined;
+    }
 
     await saveStudyLog(logRecord);
 
@@ -566,7 +628,7 @@ export async function createMultiplePlans(plans: CreatePlanInput[]): Promise<{
  */
 export async function updateSession(logId: string, updates: Partial<LogItem>): Promise<{ success: boolean; log?: LogItem; error?: string }> {
   try {
-    const allLogs = await getStudyLogs(100);
+    const allLogs = await getStudyLogs(1000);
     const existing = allLogs.find(l => l.id === logId);
 
     if (!existing) {
@@ -584,9 +646,26 @@ export async function updateSession(logId: string, updates: Partial<LogItem>): P
       updatedLog.subject = normalizeSubjectKey(updates.subject);
     }
 
-    // Recompute review date if relevant study metrics changed
-    if (updates.sessionType || updates.retentionScore || updates.checkingMins || updates.practiceMins || updates.errors) {
-      updatedLog.nextReviewDate = calculateNextReviewDate(updatedLog, allLogs);
+    if (updatedLog.sessionType === 'Exercise') {
+      updatedLog.revisionStage = undefined;
+      updatedLog.nextReviewDate = undefined;
+    } else if (
+      updates.sessionType ||
+      updates.retentionScore ||
+      updates.checkingMins ||
+      updates.practiceMins ||
+      updates.errors
+    ) {
+      const policy = getIntervalSettings();
+      const combined = allLogs.map(l => (l.id === logId ? updatedLog : l));
+      const histories = buildTopicHistories(combined, policy);
+      const key = generateTopicKey(updatedLog.subject, updatedLog.topic, updatedLog.chapter);
+      const summary = histories.get(key);
+      if (summary) {
+        const adaptive = calculateAdaptiveInterval(summary, SPACED_REPETITION_CONFIG, policy);
+        updatedLog.revisionStage = adaptive.stageIndex;
+        updatedLog.nextReviewDate = adaptive.dueDate;
+      }
     }
 
     await saveStudyLog(updatedLog);
@@ -721,7 +800,7 @@ export async function deleteShortcut(shortcutId: string): Promise<void> {
  * Retrieves deterministic adaptive revision recommendations across all historical study logs
  */
 export async function getAdaptiveRevisionRecommendations(referenceDate?: string): Promise<RevisionRecommendation[]> {
-  const allLogs = await getStudyLogs(500);
+  const allLogs = await getStudyLogs(1000);
   return generateAdaptiveRecommendations(allLogs, referenceDate);
 }
 

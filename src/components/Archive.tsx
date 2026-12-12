@@ -1,9 +1,11 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { LogItem, getSubjectConfig, getTotalStudyTime, deduplicateLogs } from '../types';
 import { getStudyLogs, deleteStudyLog } from '../services/dbService';
 import { useSubjects } from '../context/SubjectContext';
 import { AxIcon } from './AxionIcons';
 import { sound } from '../utils/sound';
+import { useViewportProfile, useModalViewportGuard } from '../hooks/useViewportProfile';
 import {
   filterAndSortArchiveLogs,
   buildCalendarMonthGrid
@@ -20,6 +22,9 @@ export interface ArchiveProps {
 
 export default function Archive({ logs: propLogs, setLogs: propSetLogs }: ArchiveProps = {}) {
   const { subjects } = useSubjects();
+  const profile = useViewportProfile();
+  const isMobile = profile === 'mobile';
+  const isLandscape = profile === 'landscape';
   const [internalLogs, setInternalLogs] = useState<LogItem[]>([]);
   const logs = propLogs ?? internalLogs;
   const setLogs = propSetLogs ?? setInternalLogs;
@@ -32,20 +37,27 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [sortOrder, setSortOrder] = useState<'DESC' | 'ASC'>('DESC');
 
-  // Unified Filter & Calendar Popover
+  // Unified Filter & Calendar Sheet (defaults strictly to false)
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [calendarMonth, setCalendarMonth] = useState(() => new Date());
-  const popoverRef = useRef<HTMLDivElement>(null);
 
-  // Session Inspector & Back Navigation Gesture State
+  // Session Inspector & Back Navigation Gesture State (defaults strictly to null/closed)
   const [selectedSession, setSelectedSession] = useState<LogItem | null>(null);
   const [isInspectorClosing, setIsInspectorClosing] = useState(false);
 
-  // Scratchpad Full-Screen Zoom Modal State
+  // Scratchpad Full-Screen Zoom Modal State (defaults strictly to null/closed)
   const [zoomScratchpad, setZoomScratchpad] = useState<string | null>(null);
 
   // Animated Exit State for Deletion
   const [exitingLogIds, setExitingLogIds] = useState<Record<string, boolean>>({});
+
+  // Strictly close modals & popovers on tab switch, screen rotation, viewport resize, or Escape
+  useModalViewportGuard(Boolean(selectedSession), () => {
+    setIsInspectorClosing(false);
+    setSelectedSession(null);
+  });
+  useModalViewportGuard(Boolean(zoomScratchpad), () => setZoomScratchpad(null));
+  useModalViewportGuard(filterPopoverOpen, () => setFilterPopoverOpen(false));
 
   useEffect(() => {
     let mounted = true;
@@ -90,19 +102,6 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
       window.removeEventListener('axion-log-deleted', handleLogChange);
     };
   }, []);
-
-  // Close popover on outside click
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
-        setFilterPopoverOpen(false);
-      }
-    };
-    if (filterPopoverOpen) {
-      document.addEventListener('mousedown', handleClickOutside);
-    }
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [filterPopoverOpen]);
 
   const filteredLogs = useMemo(
     () =>
@@ -187,17 +186,17 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
           return next;
         });
       }
-    }, 220);
+    }, 180);
   };
 
   const handleCloseInspector = () => {
     if (!selectedSession || isInspectorClosing) return;
-    sound.playClick();
+    sound.playModalClose();
     setIsInspectorClosing(true);
     setTimeout(() => {
       setSelectedSession(null);
       setIsInspectorClosing(false);
-    }, 240);
+    }, 220);
   };
 
   const monthLabel = calendarMonth.toLocaleDateString('en-US', {
@@ -205,101 +204,104 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
     year: 'numeric'
   });
 
-  const isBackgroundScaled = Boolean(selectedSession) && !isInspectorClosing;
   const activeModeIndex = MODE_OPTIONS.indexOf(selectedType as any);
 
   return (
-    <div className="w-full flex flex-col gap-5 select-none ax-enter pb-10">
-      {/* BACKGROUND ARCHIVE CANVAS (Scales 0.97 -> 1.0 over 260ms on Back Gesture) */}
-      <div
-        className="ax-bg-canvas-scale flex flex-col gap-5"
-        style={{
-          transform: isBackgroundScaled ? 'scale(0.97)' : 'scale(1)',
-          opacity: isBackgroundScaled ? 0.78 : 1
-        }}
+    <div
+      className={`w-full flex-1 min-h-0 flex flex-col gap-3 sm:gap-4 select-none ${
+        isMobile ? 'overflow-y-auto overscroll-contain pb-24' : 'h-full overflow-hidden'
+      }`}
+    >
+      {/* 1. OVERVIEW METRICS STRIP (Scrolls off naturally on phones; pinned on tablets/desktop) */}
+      <section className={`shrink-0 axion-surface-l1 ${isMobile ? 'p-3' : isLandscape ? 'p-4 lg:p-5' : 'p-3.5'}`}>
+        <div className={`flex items-center justify-between ${isMobile ? 'mb-2' : 'mb-3'}`}>
+          <div className="flex items-center gap-2.5">
+            <h2 className="text-sm sm:text-base font-bold tracking-tight ax-text">Overview</h2>
+            <span className="text-[11px] sm:text-xs font-mono ax-accent-pill border px-2.5 py-0.5 sm:py-1 rounded-lg tabular-nums">
+              {filteredLogs.length} Logged
+            </span>
+          </div>
+
+          {selectedDate && (
+            <button
+              onClick={() => setSelectedDate(null)}
+              className="ax-pressable px-2.5 py-1 rounded-lg ax-well-chip border text-xs font-mono ax-status-sky flex items-center gap-1.5 cursor-pointer"
+            >
+              <span>{selectedDate}</span>
+              <AxIcon name="close" className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        <div className={`grid ${isLandscape ? 'grid-cols-4 gap-3.5' : 'grid-cols-2 gap-2.5'}`}>
+          {/* Metric 1: Total Study Time */}
+          <div className={`axion-surface-l2 flex flex-col justify-between gap-1 ${isMobile ? 'p-2.5' : 'p-3.5'}`}>
+            <div className="flex items-center justify-between ax-text-muted">
+              <span className="text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider">Time</span>
+              <AxIcon name="time" className="w-4 h-4 sm:w-5 sm:h-5 ax-status-emerald" />
+            </div>
+            <div className="text-lg sm:text-xl lg:text-2xl font-bold font-mono ax-text tabular-nums">
+              {archiveMetrics.formattedTime}
+            </div>
+          </div>
+
+          {/* Metric 2: Sessions Logged */}
+          <div className={`axion-surface-l2 flex flex-col justify-between gap-1 ${isMobile ? 'p-2.5' : 'p-3.5'}`}>
+            <div className="flex items-center justify-between ax-text-muted">
+              <span className="text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider">Sessions</span>
+              <AxIcon name="archive" className="w-4 h-4 sm:w-5 sm:h-5 ax-status-sky" />
+            </div>
+            <div className="text-lg sm:text-xl lg:text-2xl font-bold font-mono ax-text tabular-nums">
+              {filteredLogs.length}
+            </div>
+          </div>
+
+          {/* Metric 3: Questions Solved */}
+          <div className={`axion-surface-l2 flex flex-col justify-between gap-1 ${isMobile ? 'p-2.5' : 'p-3.5'}`}>
+            <div className="flex items-center justify-between ax-text-muted">
+              <span className="text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider">Questions</span>
+              <AxIcon name="mcq" className="w-4 h-4 sm:w-5 sm:h-5 ax-status-amber" />
+            </div>
+            <div className="text-lg sm:text-xl lg:text-2xl font-bold font-mono ax-text tabular-nums">
+              {archiveMetrics.totalQuestions}
+            </div>
+          </div>
+
+          {/* Metric 4: Average Retention */}
+          <div className={`axion-surface-l2 flex flex-col justify-between gap-1 ${isMobile ? 'p-2.5' : 'p-3.5'}`}>
+            <div className="flex items-center justify-between ax-text-muted">
+              <span className="text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider">Retention</span>
+              <AxIcon name="retention" className="w-4 h-4 sm:w-5 sm:h-5 ax-status-emerald" />
+            </div>
+            <div className="text-lg sm:text-xl lg:text-2xl font-bold font-mono ax-status-emerald tabular-nums">
+              {archiveMetrics.avgRetention} / 10
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 2. SESSIONS WORKSPACE */}
+      <section
+        className={`axion-surface-l1 flex flex-col ${
+          isMobile ? '' : 'flex-1 min-h-0 overflow-hidden'
+        }`}
       >
-        {/* 1. TOP OVERVIEW METRICS STRIP (Strictly Harmonized with Tracker & Revision) */}
-        <section className="axion-surface-l1 p-5 md:p-6">
-          <div className="flex items-center justify-between mb-4">
-            <div className="flex items-center gap-2.5">
-              <h2 className="text-base font-bold tracking-tight text-white">Overview</h2>
-              <span className="text-xs font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-lg tabular-nums">
-                {filteredLogs.length} Logged
-              </span>
-            </div>
-
-            {selectedDate && (
-              <button
-                onClick={() => setSelectedDate(null)}
-                className="ax-pressable px-2.5 py-1 rounded-lg bg-sky-500/15 border border-sky-500/30 text-xs font-mono text-sky-400 flex items-center gap-1.5 cursor-pointer"
-              >
-                <span>{selectedDate}</span>
-                <AxIcon name="close" className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-12 gap-4 lg:gap-5">
-            {/* Metric 1: Total Study Time */}
-            <div className="col-span-6 md:col-span-3 axion-surface-l2 p-4 flex flex-col justify-between gap-2">
-              <div className="flex items-center justify-between text-slate-400">
-                <span className="text-[11px] font-semibold uppercase tracking-wider">Time</span>
-                <AxIcon name="time" className="w-5 h-5 text-emerald-400" />
-              </div>
-              <div className="text-2xl font-bold font-mono text-white tabular-nums">
-                {archiveMetrics.formattedTime}
+        {isMobile ? (
+          <>
+            {/* Mobile Title Row (Scrolls off cleanly) */}
+            <div className="px-3 pt-3 pb-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-base font-bold tracking-tight ax-text">Sessions</h2>
+                <span className="text-xs font-mono ax-accent-pill border px-2.5 py-0.5 rounded-lg tabular-nums">
+                  {filteredLogs.length}
+                </span>
               </div>
             </div>
 
-            {/* Metric 2: Sessions Logged */}
-            <div className="col-span-6 md:col-span-3 axion-surface-l2 p-4 flex flex-col justify-between gap-2">
-              <div className="flex items-center justify-between text-slate-400">
-                <span className="text-[11px] font-semibold uppercase tracking-wider">Sessions</span>
-                <AxIcon name="archive" className="w-5 h-5 text-sky-400" />
-              </div>
-              <div className="text-2xl font-bold font-mono text-white tabular-nums">
-                {filteredLogs.length}
-              </div>
-            </div>
-
-            {/* Metric 3: Questions Solved */}
-            <div className="col-span-6 md:col-span-3 axion-surface-l2 p-4 flex flex-col justify-between gap-2">
-              <div className="flex items-center justify-between text-slate-400">
-                <span className="text-[11px] font-semibold uppercase tracking-wider">Questions</span>
-                <AxIcon name="mcq" className="w-5 h-5 text-amber-400" />
-              </div>
-              <div className="text-2xl font-bold font-mono text-white tabular-nums">
-                {archiveMetrics.totalQuestions}
-              </div>
-            </div>
-
-            {/* Metric 4: Average Retention */}
-            <div className="col-span-6 md:col-span-3 axion-surface-l2 p-4 flex flex-col justify-between gap-2">
-              <div className="flex items-center justify-between text-slate-400">
-                <span className="text-[11px] font-semibold uppercase tracking-wider">Retention</span>
-                <AxIcon name="retention" className="w-5 h-5 text-emerald-400" />
-              </div>
-              <div className="text-2xl font-bold font-mono text-emerald-400 tabular-nums">
-                {archiveMetrics.avgRetention} / 10
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* 2. SESSIONS COMMAND & FILTER BAR */}
-        <section className="axion-surface-l1 p-5 md:p-6 flex flex-col gap-4">
-          <div className="grid grid-cols-12 items-center gap-3">
-            <div className="col-span-12 md:col-span-4 flex items-center gap-3">
-              <h2 className="text-base font-bold tracking-tight text-white">Sessions</h2>
-              <span className="text-xs font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-lg tabular-nums">
-                {filteredLogs.length}
-              </span>
-            </div>
-
-            <div className="col-span-12 md:col-span-8 flex flex-wrap sm:flex-nowrap items-center justify-end gap-2.5">
-              {/* Dynamic Focus Search Bar */}
-              <div className="ax-search-shell relative flex-1 sm:max-w-xs rounded-xl">
-                <div className="ax-search-icon absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none flex items-center justify-center">
+            {/* Mobile: ONLY Search Bar Line Freezes at Top */}
+            <div className="sticky top-0 z-20 mx-2 px-2 py-1.5 rounded-2xl ax-sticky-search-bar flex items-center gap-2">
+              <div className="ax-search-shell relative flex-1 rounded-xl">
+                <div className="ax-search-icon absolute left-3 top-1/2 -translate-y-1/2 ax-text-muted pointer-events-none flex items-center justify-center">
                   <AxIcon name="search" className="w-4 h-4" />
                 </div>
                 <input
@@ -307,25 +309,48 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
                   value={searchQuery}
                   onChange={e => setSearchQuery(e.target.value)}
                   placeholder="Search chapters, topics..."
-                  className="w-full bg-transparent pl-9 pr-8 py-2 text-xs text-white placeholder-slate-500 outline-none"
+                  className="w-full bg-transparent pl-9 pr-9 text-xs ax-text placeholder:opacity-55 outline-none min-h-[44px] py-2"
                 />
                 {searchQuery && (
                   <button
                     onClick={() => setSearchQuery('')}
-                    className="ax-clear-btn absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                    className="ax-clear-btn absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center ax-text-muted hover:opacity-100 cursor-pointer"
                   >
                     <AxIcon name="close" className="w-4 h-4" />
                   </button>
                 )}
               </div>
 
-              {/* Segmented Mode Filter Pills with Sliding Glider */}
-              <div className="relative grid grid-cols-4 gap-1 p-1 rounded-xl bg-black/35 border border-white/[0.08] shrink-0 min-w-[240px]">
+              <button
+                onClick={() => {
+                  sound.playModalOpen();
+                  setFilterPopoverOpen(true);
+                }}
+                className={`ax-pressable relative min-h-[44px] min-w-[44px] px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center border cursor-pointer shrink-0 ${
+                  filterPopoverOpen || activeFilterCount > 0
+                    ? 'ax-accent-pill'
+                    : 'ax-well-chip hover:opacity-90'
+                }`}
+                aria-label="Filter Archive"
+                title="Filter Archive"
+              >
+                <AxIcon name="filter" className="w-4 h-4" />
+                {activeFilterCount > 0 && (
+                  <span className="ax-accent-btn absolute -top-1 -right-1 w-4 h-4 rounded-full text-[9px] font-mono font-bold flex items-center justify-center tabular-nums">
+                    {activeFilterCount}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {/* Mobile Mode Tabs (Scrolls off naturally below the sticky search line) */}
+            <div className="px-3 pt-2.5 pb-1">
+              <div className="relative grid grid-cols-4 gap-1 p-1 rounded-xl ax-pill-track border min-h-[44px]">
                 <div
                   aria-hidden="true"
-                  className="ax-glider-pill absolute top-1 bottom-1 left-1 w-[calc((100%-20px)/4)] rounded-lg bg-emerald-500/20 border border-emerald-500/35 pointer-events-none"
+                  className="ax-glider-pill ax-accent-pill border absolute top-1 bottom-1 left-1 w-[calc((100%-20px)/4)] rounded-lg pointer-events-none"
                   style={{
-                    transform: `translateX(calc(${activeModeIndex >= 0 ? activeModeIndex : 0} * (100% + 4px)))`
+                    transform: `translate3d(calc(${activeModeIndex >= 0 ? activeModeIndex : 0} * (100% + 4px)), 0, 0)`
                   }}
                 />
                 {MODE_OPTIONS.map(m => (
@@ -335,197 +360,136 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
                       sound.playClick();
                       setSelectedType(m);
                     }}
-                    className={`relative z-10 px-2.5 py-1 rounded-lg text-xs font-semibold capitalize cursor-pointer text-center transition-colors ${
+                    className={`relative z-10 px-1.5 rounded-lg text-[11px] font-semibold capitalize cursor-pointer text-center min-h-[36px] py-2 ${
                       selectedType === m
-                        ? 'text-emerald-400'
-                        : 'text-slate-400 hover:text-slate-200'
+                        ? ''
+                        : 'ax-text-muted hover:opacity-90'
                     }`}
+                    style={selectedType === m ? { color: 'var(--accent-primary)' } : undefined}
                   >
                     {m === 'ALL' ? 'All' : m}
                   </button>
                 ))}
               </div>
+            </div>
+          </>
+        ) : (
+          /* Tablet & Landscape Sticky Pinned Header, Search Bar, Mode Tabs & Filter Trigger */
+          <div
+            className={`sticky top-0 z-20 shrink-0 border-b ax-border-subtle ax-header-glass flex ${
+              isLandscape
+                ? 'flex-row items-center justify-between gap-3 px-5 py-4'
+                : 'flex-col gap-2.5 p-4'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-base font-bold tracking-tight ax-text">Sessions</h2>
+                <span className="text-xs font-mono ax-accent-pill border px-2.5 py-0.5 rounded-lg tabular-nums">
+                  {filteredLogs.length}
+                </span>
+              </div>
+            </div>
 
-              {/* Unified Filter & Calendar Trigger */}
-              <div className="relative" ref={popoverRef}>
+            <div
+              className={`flex gap-2 ${
+                isLandscape
+                  ? 'flex-row items-center justify-end flex-1'
+                  : 'flex-col w-full'
+              }`}
+            >
+              {/* Dynamic Focus Search Bar */}
+              <div className={`ax-search-shell relative flex-1 rounded-xl ${isLandscape ? 'max-w-xs' : 'w-full'}`}>
+                <div className="ax-search-icon absolute left-3 top-1/2 -translate-y-1/2 ax-text-muted pointer-events-none flex items-center justify-center">
+                  <AxIcon name="search" className="w-4 h-4" />
+                </div>
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={e => setSearchQuery(e.target.value)}
+                  placeholder="Search chapters, topics..."
+                  className="w-full bg-transparent pl-9 pr-9 py-2 text-xs ax-text placeholder:opacity-55 outline-none"
+                />
+                {searchQuery && (
+                  <button
+                    onClick={() => setSearchQuery('')}
+                    className="ax-clear-btn absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center ax-text-muted hover:opacity-100 cursor-pointer"
+                  >
+                    <AxIcon name="close" className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-end">
+                {/* Segmented Mode Filter Pills with Sliding Glider */}
+                <div className="relative grid grid-cols-4 gap-1 p-1 rounded-xl ax-pill-track border shrink-0 min-w-[232px]">
+                  <div
+                    aria-hidden="true"
+                    className="ax-glider-pill ax-accent-pill border absolute top-1 bottom-1 left-1 w-[calc((100%-20px)/4)] rounded-lg pointer-events-none"
+                    style={{
+                      transform: `translate3d(calc(${activeModeIndex >= 0 ? activeModeIndex : 0} * (100% + 4px)), 0, 0)`
+                    }}
+                  />
+                  {MODE_OPTIONS.map(m => (
+                    <button
+                      key={m}
+                      onClick={() => {
+                        sound.playClick();
+                        setSelectedType(m);
+                      }}
+                      className={`relative z-10 px-2.5 py-1.5 rounded-lg text-xs font-semibold capitalize cursor-pointer text-center ${
+                        selectedType === m
+                          ? ''
+                          : 'ax-text-muted hover:opacity-90'
+                      }`}
+                      style={selectedType === m ? { color: 'var(--accent-primary)' } : undefined}
+                    >
+                      {m === 'ALL' ? 'All' : m}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Unified Filter & Calendar Drawer Trigger */}
                 <button
                   onClick={() => {
-                    sound.playClick();
-                    setFilterPopoverOpen(!filterPopoverOpen);
+                    sound.playModalOpen();
+                    setFilterPopoverOpen(true);
                   }}
-                  className={`ax-pressable px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 border cursor-pointer ${
+                  className={`ax-pressable px-3 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border cursor-pointer shrink-0 ${
                     filterPopoverOpen || activeFilterCount > 0
-                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400'
-                      : 'bg-white/[0.05] hover:bg-white/[0.09] border-white/[0.08] text-white'
+                      ? 'ax-accent-pill'
+                      : 'ax-well-chip hover:opacity-90'
                   }`}
                 >
-                  <AxIcon name="filter" className="w-4 h-4 text-white ax-icon-white" />
+                  <AxIcon name="filter" className="w-4 h-4" />
                   <span>{activeFilterCount > 0 ? `${activeFilterCount} Active` : 'Filter'}</span>
                 </button>
-
-                {/* Origin-Bound Unified Filter & Calendar Popover */}
-                {filterPopoverOpen && (
-                  <div className="ax-popover-origin absolute right-0 top-12 w-80 sm:w-96 p-5 z-50 flex flex-col gap-4">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-sm font-bold text-white">Filter Archive</h3>
-                      {activeFilterCount > 0 && (
-                        <button
-                          onClick={() => {
-                            setSelectedSubject('ALL');
-                            setSelectedType('ALL');
-                            setSelectedDate(null);
-                            setSortOrder('DESC');
-                          }}
-                          className="text-xs font-mono text-emerald-400 hover:underline cursor-pointer"
-                        >
-                          Reset
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Subject Pills */}
-                    <div className="flex flex-col gap-1.5">
-                      <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                        Subject
-                      </span>
-                      <div className="flex flex-wrap gap-1.5">
-                        <button
-                          onClick={() => setSelectedSubject('ALL')}
-                          className={`ax-pressable px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
-                            selectedSubject === 'ALL'
-                              ? 'bg-emerald-500 text-slate-950 font-bold'
-                              : 'bg-white/[0.05] text-slate-300'
-                          }`}
-                        >
-                          All
-                        </button>
-                        {subjects.map(s => (
-                          <button
-                            key={s.id}
-                            onClick={() => setSelectedSubject(s.id)}
-                            className={`ax-pressable px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
-                              selectedSubject === s.id
-                                ? 'bg-emerald-500 text-slate-950 font-bold'
-                                : 'bg-white/[0.05] text-slate-300'
-                            }`}
-                          >
-                            {s.name}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Sort Order */}
-                    <div className="flex flex-col gap-1.5">
-                      <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                        Sort Order
-                      </span>
-                      <select
-                        value={sortOrder}
-                        onChange={e => setSortOrder(e.target.value as 'DESC' | 'ASC')}
-                        className="ios-glass-input px-2.5 py-1.5 text-xs text-white"
-                      >
-                        <option value="DESC" className="bg-slate-900">
-                          Newest First
-                        </option>
-                        <option value="ASC" className="bg-slate-900">
-                          Oldest First
-                        </option>
-                      </select>
-                    </div>
-
-                    {/* Calendar Month Picker */}
-                    <div className="flex flex-col gap-2 pt-2 border-t border-white/[0.08]">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-mono font-bold text-white">
-                          {monthLabel}
-                        </span>
-                        <div className="flex items-center gap-1">
-                          <button
-                            onClick={() =>
-                              setCalendarMonth(
-                                new Date(
-                                  calendarMonth.getFullYear(),
-                                  calendarMonth.getMonth() - 1,
-                                  1
-                                )
-                              )
-                            }
-                            className="ax-pressable p-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 cursor-pointer"
-                          >
-                            <AxIcon name="chevron-left" className="w-4 h-4 text-white ax-icon-white" />
-                          </button>
-                          <button
-                            onClick={() =>
-                              setCalendarMonth(
-                                new Date(
-                                  calendarMonth.getFullYear(),
-                                  calendarMonth.getMonth() + 1,
-                                  1
-                                )
-                              )
-                            }
-                            className="ax-pressable p-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 cursor-pointer"
-                          >
-                            <AxIcon name="chevron-right" className="w-4 h-4 text-white ax-icon-white" />
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-7 gap-1 text-center text-[10px] font-mono text-slate-500">
-                        {['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((d, i) => (
-                          <span key={i}>{d}</span>
-                        ))}
-                      </div>
-
-                      <div className="grid grid-cols-7 gap-1">
-                        {calendarDays.map(cell => {
-                          const isSelected = selectedDate === cell.dateStr;
-                          return (
-                            <button
-                              key={cell.dateStr}
-                              onClick={() =>
-                                setSelectedDate(isSelected ? null : cell.dateStr)
-                              }
-                              className={`ax-pressable h-8 rounded-lg text-[11px] font-mono flex flex-col items-center justify-center relative cursor-pointer ${
-                                !cell.inMonth ? 'opacity-30' : ''
-                              } ${
-                                isSelected
-                                  ? 'bg-emerald-500 text-slate-950 font-bold'
-                                  : cell.sessionCount > 0
-                                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                                  : 'hover:bg-white/[0.06] text-slate-300'
-                              }`}
-                            >
-                              <span>{cell.day}</span>
-                              {cell.sessionCount > 0 && !isSelected && (
-                                <span className="w-1 h-1 rounded-full bg-emerald-400 mt-0.5" />
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </div>
-                )}
               </div>
             </div>
           </div>
+        )}
 
-          {/* Session Cards Grid Feed */}
+        {/* Session Cards Feed (Inner scroll on Tablet/Landscape; unified outer scroll on Mobile) */}
+        <div
+          className={
+            isMobile
+              ? 'p-3'
+              : 'flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 lg:p-5 pb-20'
+          }
+        >
           {loading ? (
-            <div className="py-12 text-center text-xs font-mono text-slate-400">
+            <div className="py-12 text-center text-xs font-mono ax-text-muted">
               Loading archive sessions...
             </div>
           ) : filteredLogs.length === 0 ? (
             <div className="axion-surface-l2 py-12 px-4 flex flex-col items-center justify-center text-center gap-2.5 rounded-[20px]">
-              <div className="w-10 h-10 rounded-xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-center text-slate-400">
+              <div className="w-10 h-10 rounded-xl ax-well-chip flex items-center justify-center ax-text-muted">
                 <AxIcon name="archive" className="w-5 h-5" />
               </div>
-              <p className="text-xs font-mono text-slate-400">No sessions match active filters</p>
+              <p className="text-xs font-mono ax-text-muted">No sessions match active filters</p>
             </div>
           ) : (
-            <div className="grid grid-cols-12 gap-3.5">
+            <div className={`grid ${isLandscape ? 'grid-cols-2 gap-3.5' : 'grid-cols-1 gap-3'}`}>
               {filteredLogs.map(log => {
                 const subConfig = getSubjectConfig(log.subject);
                 const totalMins = getTotalStudyTime(log);
@@ -548,10 +512,10 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
                   <div
                     key={log.id}
                     onClick={() => {
-                      sound.playClick();
+                      sound.playModalOpen();
                       setSelectedSession(log);
                     }}
-                    className={`col-span-12 md:col-span-6 axion-surface-l2 p-4 rounded-[16px] border border-white/[0.06] hover:border-white/[0.12] transition-all flex flex-col justify-between gap-3 cursor-pointer ${
+                    className={`axion-surface-l2 p-4 rounded-[16px] flex flex-col justify-between gap-3 cursor-pointer ${
                       isExiting ? 'ax-item-exit' : ''
                     }`}
                   >
@@ -578,32 +542,34 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
                           >
                             {log.sessionType}
                           </span>
-                          <span className="text-xs font-mono text-slate-400 tabular-nums">
+                          <span className="text-xs font-mono ax-text-muted tabular-nums">
                             {dateLabel}
                           </span>
                         </div>
 
                         <button
                           onClick={e => handleDeleteSession(log.id, e)}
-                          className="ax-pressable p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                          className={`ax-pressable rounded-lg ax-text-muted hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer flex items-center justify-center ${
+                            isMobile ? 'min-w-[44px] min-h-[44px] p-2.5' : 'p-1.5'
+                          }`}
                           title="Delete Session"
                         >
                           <AxIcon name="delete" className="w-4 h-4" />
                         </button>
                       </div>
 
-                      <h3 className="text-sm font-bold text-white leading-snug">
+                      <h3 className="text-sm font-bold ax-text leading-snug">
                         {log.topic}
                       </h3>
 
                       {log.chapter && (
-                        <span className="text-xs font-mono text-slate-400">
+                        <span className="text-xs font-mono ax-text-muted">
                           {log.chapter}
                         </span>
                       )}
 
                       {(log.notes || log.frictionAnalysis) && (
-                        <p className="text-xs text-slate-300 bg-black/25 p-2.5 rounded-lg border border-white/[0.05] leading-relaxed">
+                        <p className="text-xs ax-text-secondary glass-inner-well p-2.5 rounded-lg leading-relaxed">
                           {log.notes || log.frictionAnalysis}
                         </p>
                       )}
@@ -613,9 +579,10 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
                           type="button"
                           onClick={e => {
                             e.stopPropagation();
+                            sound.playModalOpen();
                             setZoomScratchpad(log.scratchpadImage!);
                           }}
-                          className="ax-pressable relative group overflow-hidden rounded-xl border border-white/10 h-24 w-full bg-black/40 cursor-pointer mt-1"
+                          className="ax-pressable relative group overflow-hidden rounded-xl border ax-border-glass h-24 w-full glass-inner-well cursor-pointer mt-1"
                         >
                           <img
                             src={log.scratchpadImage}
@@ -627,26 +594,26 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
                     </div>
 
                     {/* Tabular Metrics Strip */}
-                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/[0.06] text-[11px] font-mono text-slate-300 tabular-nums">
-                      <span className="px-2 py-0.5 rounded bg-black/30 flex items-center gap-1">
-                        <AxIcon name="time" className="w-3.5 h-3.5 text-emerald-400" />
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t ax-border-subtle text-[11px] font-mono ax-text-secondary tabular-nums">
+                      <span className="px-2 py-0.5 rounded ax-well-chip flex items-center gap-1">
+                        <AxIcon name="time" className="w-3.5 h-3.5 ax-status-emerald" />
                         <span>{totalMins}m</span>
                       </span>
 
                       {log.mcqCount && log.mcqCount > 0 ? (
-                        <span className="px-2 py-0.5 rounded bg-black/30 text-amber-400">
+                        <span className="px-2 py-0.5 rounded ax-well-chip ax-status-amber">
                           {log.mcqCount} MCQs
                         </span>
                       ) : null}
 
                       {log.startPage !== undefined && log.endPage !== undefined ? (
-                        <span className="px-2 py-0.5 rounded bg-black/30 text-sky-400">
+                        <span className="px-2 py-0.5 rounded ax-well-chip ax-status-sky">
                           Pgs {log.startPage}–{log.endPage}
                         </span>
                       ) : null}
 
                       {log.retentionScore ? (
-                        <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 font-semibold border border-emerald-500/25">
+                        <span className="px-2 py-0.5 rounded ax-accent-pill font-semibold border">
                           Retention: {log.retentionScore}.0 / 10
                         </span>
                       ) : null}
@@ -656,155 +623,422 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
               })}
             </div>
           )}
-        </section>
-      </div>
+        </div>
+      </section>
 
-      {/* 3. SESSION INSPECTOR PANEL WITH BACK NAVIGATION GESTURE */}
-      {selectedSession && (
-        <div
-          onClick={handleCloseInspector}
-          className="fixed inset-0 z-[85] bg-black/65 backdrop-blur-md flex justify-end"
-        >
-          <div
-            onClick={e => e.stopPropagation()}
-            className={`w-full max-w-lg h-full ax-window rounded-none sm:rounded-l-[24px] p-6 flex flex-col justify-between overflow-y-auto ${
-              isInspectorClosing ? 'ax-panel-dismiss-right' : 'ax-window-emerge'
-            }`}
-          >
-            <div className="flex flex-col gap-5">
-              {/* Back Gesture Header */}
-              <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
+      {/* 3. FULL-VIEWPORT LOCKED SESSION / TOPIC DETAILS INSPECTOR SHEET (100dvh, Zero Drag/Shift, Inner-Only Scroll) */}
+      {selectedSession &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="ax-locked-modal-backdrop z-[100] flex justify-end items-end sm:items-stretch">
+            <div className="absolute inset-0" onClick={handleCloseInspector} />
+            <div
+              onClick={e => e.stopPropagation()}
+              className={`ax-locked-modal-sheet relative z-10 w-full sm:w-[460px] lg:w-[500px] ax-window rounded-none sm:rounded-l-[24px] border-l ax-border-glass ${
+                isInspectorClosing ? 'ax-panel-dismiss-right' : 'ax-modal-sheet-enter'
+              }`}
+            >
+              {/* Pinned Back Gesture Header */}
+              <div className="shrink-0 px-5 py-4 border-b ax-border-subtle ax-header-glass flex items-center justify-between gap-2">
                 <button
                   onClick={handleCloseInspector}
-                  className="ax-pressable px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+                  className="ax-pressable min-h-[44px] px-3 py-2 rounded-xl ax-well-chip hover:opacity-90 border text-xs font-semibold ax-text flex items-center gap-1.5 cursor-pointer"
                 >
-                  <AxIcon name="chevron-left" className="w-4 h-4 text-white ax-icon-white" />
+                  <AxIcon name="chevron-left" className="w-4 h-4" />
                   <span>Back</span>
                 </button>
-                <h3 className="text-base font-bold text-white">Details</h3>
+                <h3 className="text-base font-bold ax-text">Topic Details</h3>
+                <button
+                  type="button"
+                  onClick={handleCloseInspector}
+                  className="ax-pressable min-w-[44px] min-h-[44px] w-11 h-11 sm:w-9 sm:h-9 sm:min-w-[36px] sm:min-h-[36px] rounded-xl ax-well-chip hover:opacity-90 flex items-center justify-center ax-text-secondary hover:opacity-100 cursor-pointer"
+                  aria-label="Close"
+                >
+                  <AxIcon name="close" className="w-4 h-4" />
+                </button>
               </div>
 
-              <div className="axion-surface-l2 p-4 rounded-[18px] flex flex-col gap-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span
-                    className="px-2.5 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase"
-                    style={{
-                      color: getSubjectConfig(selectedSession.subject).color,
-                      backgroundColor: `${getSubjectConfig(selectedSession.subject).color}18`
-                    }}
-                  >
-                    {getSubjectConfig(selectedSession.subject).name}
-                  </span>
-                  <span className="text-xs font-mono text-slate-400 tabular-nums">
-                    {selectedSession.timestamp
-                      ? new Date(selectedSession.timestamp).toLocaleDateString('en-US', {
-                          month: 'short',
-                          day: 'numeric',
-                          year: 'numeric'
-                        })
-                      : 'Logged'}
-                  </span>
+              {/* Inner-Only Scrollable Inspector Body */}
+              <div className="ax-locked-modal-body px-5 py-5 flex flex-col gap-5">
+                <div className="axion-surface-l2 p-4 rounded-[18px] flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="px-2.5 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase"
+                      style={{
+                        color: getSubjectConfig(selectedSession.subject).color,
+                        backgroundColor: `${getSubjectConfig(selectedSession.subject).color}18`
+                      }}
+                    >
+                      {getSubjectConfig(selectedSession.subject).name}
+                    </span>
+                    <span className="text-xs font-mono ax-text-muted tabular-nums">
+                      {selectedSession.timestamp
+                        ? new Date(selectedSession.timestamp).toLocaleDateString('en-US', {
+                            month: 'short',
+                            day: 'numeric',
+                            year: 'numeric'
+                          })
+                        : 'Logged'}
+                    </span>
+                  </div>
+                  <h4 className="text-lg font-bold ax-text">{selectedSession.topic}</h4>
+                  {selectedSession.chapter && (
+                    <span className="text-xs font-mono ax-text-muted">
+                      {selectedSession.chapter}
+                    </span>
+                  )}
                 </div>
-                <h4 className="text-lg font-bold text-white">{selectedSession.topic}</h4>
-                {selectedSession.chapter && (
-                  <span className="text-xs font-mono text-slate-400">
-                    {selectedSession.chapter}
-                  </span>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="axion-surface-l2 p-3.5 rounded-[16px] flex flex-col gap-1">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Total Time
+                    </span>
+                    <span className="text-lg font-bold font-mono ax-status-emerald tabular-nums">
+                      {getTotalStudyTime(selectedSession)}m
+                    </span>
+                  </div>
+                  <div className="axion-surface-l2 p-3.5 rounded-[16px] flex flex-col gap-1">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Retention
+                    </span>
+                    <span className="text-lg font-bold font-mono ax-text tabular-nums">
+                      {selectedSession.retentionScore || 8}.0 / 10
+                    </span>
+                  </div>
+                </div>
+
+                {(selectedSession.notes || selectedSession.frictionAnalysis) && (
+                  <div className="axion-surface-l2 p-4 rounded-[16px] flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Notes
+                    </span>
+                    <p className="text-xs ax-text-secondary leading-relaxed">
+                      {selectedSession.notes || selectedSession.frictionAnalysis}
+                    </p>
+                  </div>
+                )}
+
+                {selectedSession.scratchpadImage && (
+                  <div className="flex flex-col gap-2">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Scratchpad
+                    </span>
+                    <img
+                      src={selectedSession.scratchpadImage}
+                      alt="Scratchpad"
+                      onClick={() => {
+                        sound.playModalOpen();
+                        setZoomScratchpad(selectedSession.scratchpadImage!);
+                      }}
+                      className="w-full max-h-64 object-contain rounded-xl glass-inner-well border ax-border-glass cursor-pointer"
+                    />
+                  </div>
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div className="axion-surface-l2 p-3.5 rounded-[16px] flex flex-col gap-1">
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                    Total Time
-                  </span>
-                  <span className="text-lg font-bold font-mono text-emerald-400 tabular-nums">
-                    {getTotalStudyTime(selectedSession)}m
-                  </span>
+              {/* Pinned Action Footer */}
+              <div className="shrink-0 px-5 py-4 border-t ax-border-subtle ax-header-glass flex items-center justify-between gap-2.5">
+                <button
+                  onClick={() => handleDeleteSession(selectedSession.id)}
+                  className="ax-pressable min-h-[44px] px-4 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-semibold ax-status-rose flex items-center gap-1.5 cursor-pointer"
+                >
+                  <AxIcon name="delete" className="w-4 h-4" />
+                  <span>Delete</span>
+                </button>
+
+                <button
+                  onClick={handleCloseInspector}
+                  className="ax-pressable min-h-[44px] px-5 py-2 rounded-xl ax-accent-btn border font-bold text-xs cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* 4. FULL-VIEWPORT LOCKED FILTER ARCHIVE DRAWER (100dvh, Zero Clipping/Off-Screen) */}
+      {filterPopoverOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="ax-locked-modal-backdrop z-[100] flex justify-end items-end sm:items-stretch">
+            <div
+              className="absolute inset-0"
+              onClick={() => {
+                sound.playModalClose();
+                setFilterPopoverOpen(false);
+              }}
+            />
+            <div
+              onClick={e => e.stopPropagation()}
+              className="ax-locked-modal-sheet ax-modal-sheet-enter relative z-10 w-full sm:w-[420px] rounded-none sm:rounded-l-[24px] ax-window border-l ax-border-glass ax-text"
+            >
+              {/* Pinned Header */}
+              <div className="shrink-0 px-5 py-4 border-b ax-border-subtle ax-header-glass flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <AxIcon name="filter" className="w-4 h-4 ax-status-emerald" />
+                  <h3 className="text-base font-bold ax-text">Filter Archive</h3>
                 </div>
-                <div className="axion-surface-l2 p-3.5 rounded-[16px] flex flex-col gap-1">
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                    Retention
-                  </span>
-                  <span className="text-lg font-bold font-mono text-white tabular-nums">
-                    {selectedSession.retentionScore || 8}.0 / 10
-                  </span>
+                <div className="flex items-center gap-2">
+                  {activeFilterCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sound.playClick();
+                        setSelectedSubject('ALL');
+                        setSelectedType('ALL');
+                        setSelectedDate(null);
+                        setSortOrder('DESC');
+                      }}
+                      className="ax-pressable min-h-[36px] px-2.5 rounded-lg ax-accent-pill border text-xs font-mono cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sound.playModalClose();
+                      setFilterPopoverOpen(false);
+                    }}
+                    className="ax-pressable min-w-[44px] min-h-[44px] w-11 h-11 sm:w-9 sm:h-9 sm:min-w-[36px] sm:min-h-[36px] rounded-xl ax-well-chip hover:opacity-90 flex items-center justify-center ax-text-secondary hover:opacity-100 cursor-pointer"
+                    aria-label="Close"
+                  >
+                    <AxIcon name="close" className="w-4 h-4" />
+                  </button>
                 </div>
               </div>
 
-              {(selectedSession.notes || selectedSession.frictionAnalysis) && (
-                <div className="axion-surface-l2 p-4 rounded-[16px] flex flex-col gap-1.5">
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                    Notes
-                  </span>
-                  <p className="text-xs text-slate-200 leading-relaxed">
-                    {selectedSession.notes || selectedSession.frictionAnalysis}
-                  </p>
-                </div>
-              )}
-
-              {selectedSession.scratchpadImage && (
+              {/* Inner-Only Scrollable Filter Controls */}
+              <div className="ax-locked-modal-body px-5 py-5 flex flex-col gap-5">
+                {/* Subject Pills */}
                 <div className="flex flex-col gap-2">
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                    Scratchpad
+                  <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                    Subject
                   </span>
-                  <img
-                    src={selectedSession.scratchpadImage}
-                    alt="Scratchpad"
-                    onClick={() => setZoomScratchpad(selectedSession.scratchpadImage!)}
-                    className="w-full max-h-64 object-contain rounded-xl bg-black/50 border border-white/10 cursor-pointer"
-                  />
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sound.playClick();
+                        setSelectedSubject('ALL');
+                      }}
+                      className={`ax-pressable min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer border ${
+                        selectedSubject === 'ALL'
+                          ? 'ax-accent-btn font-bold'
+                          : 'ax-well-chip hover:opacity-90'
+                      }`}
+                    >
+                      All
+                    </button>
+                    {subjects.map(s => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => {
+                          sound.playClick();
+                          setSelectedSubject(s.id);
+                        }}
+                        className={`ax-pressable min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer flex items-center gap-1.5 border ${
+                          selectedSubject === s.id
+                            ? 'ax-accent-btn font-bold'
+                            : 'ax-well-chip hover:opacity-90'
+                        }`}
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: selectedSubject === s.id ? 'var(--accent-contrast)' : s.color }}
+                        />
+                        <span>{s.name}</span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              )}
+
+                {/* Session Type Pills */}
+                <div className="flex flex-col gap-2">
+                  <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                    Session Mode
+                  </span>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {MODE_OPTIONS.map(m => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => {
+                          sound.playClick();
+                          setSelectedType(m);
+                        }}
+                        className={`ax-pressable min-h-[40px] px-2 py-1.5 rounded-xl text-xs font-semibold cursor-pointer text-center border ${
+                          selectedType === m
+                            ? 'ax-accent-btn font-bold'
+                            : 'ax-well-chip hover:opacity-90'
+                        }`}
+                      >
+                        {m === 'ALL' ? 'All' : m}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Sort Order */}
+                <div className="flex flex-col gap-2">
+                  <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                    Sort Order
+                  </span>
+                  <select
+                    value={sortOrder}
+                    onChange={e => setSortOrder(e.target.value as 'DESC' | 'ASC')}
+                    className="ios-glass-input px-3 py-2.5 min-h-[44px] text-xs ax-text"
+                  >
+                    <option value="DESC">Newest First</option>
+                    <option value="ASC">Oldest First</option>
+                  </select>
+                </div>
+
+                {/* Calendar Month Picker */}
+                <div className="flex flex-col gap-2.5 pt-3 border-t ax-border-subtle">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-mono font-bold ax-text">
+                      {monthLabel}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCalendarMonth(
+                            new Date(
+                              calendarMonth.getFullYear(),
+                              calendarMonth.getMonth() - 1,
+                              1
+                            )
+                          )
+                        }
+                        className="ax-pressable min-w-[40px] min-h-[40px] p-2 rounded-xl ax-well-chip hover:opacity-90 cursor-pointer flex items-center justify-center"
+                      >
+                        <AxIcon name="chevron-left" className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCalendarMonth(
+                            new Date(
+                              calendarMonth.getFullYear(),
+                              calendarMonth.getMonth() + 1,
+                              1
+                            )
+                          )
+                        }
+                        className="ax-pressable min-w-[40px] min-h-[40px] p-2 rounded-xl ax-well-chip hover:opacity-90 cursor-pointer flex items-center justify-center"
+                      >
+                        <AxIcon name="chevron-right" className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-7 gap-1 text-center text-[10px] font-mono ax-text-muted">
+                    {['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((d, i) => (
+                      <span key={i}>{d}</span>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-7 gap-1">
+                    {calendarDays.map(cell => {
+                      const isSelected = selectedDate === cell.dateStr;
+                      return (
+                        <button
+                          key={cell.dateStr}
+                          type="button"
+                          onClick={() => {
+                            sound.playClick();
+                            setSelectedDate(isSelected ? null : cell.dateStr);
+                          }}
+                          className={`ax-pressable h-10 rounded-xl text-[11px] font-mono flex flex-col items-center justify-center relative cursor-pointer ${
+                            !cell.inMonth ? 'opacity-30' : ''
+                          } ${
+                            isSelected
+                              ? 'ax-accent-btn border font-bold'
+                              : cell.sessionCount > 0
+                              ? 'ax-accent-pill border'
+                              : 'ax-text-secondary hover:opacity-85'
+                          }`}
+                        >
+                          <span>{cell.day}</span>
+                          {cell.sessionCount > 0 && !isSelected && (
+                            <span
+                              className="w-1 h-1 rounded-full mt-0.5"
+                              style={{ backgroundColor: 'var(--accent-primary)' }}
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Pinned Action Footer */}
+              <div className="shrink-0 px-5 py-4 border-t ax-border-subtle ax-header-glass flex items-center justify-between gap-3">
+                <span className="text-xs font-mono ax-text-muted tabular-nums">
+                  {filteredLogs.length} matching
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playModalClose();
+                    setFilterPopoverOpen(false);
+                  }}
+                  className="ax-pressable min-h-[44px] px-6 py-2 rounded-xl ax-accent-btn border font-bold text-xs cursor-pointer"
+                >
+                  Apply
+                </button>
+              </div>
             </div>
+          </div>,
+          document.body
+        )}
 
-            <div className="pt-4 border-t border-white/[0.08] flex items-center justify-between">
-              <button
-                onClick={() => handleDeleteSession(selectedSession.id)}
-                className="ax-pressable px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-semibold text-rose-400 flex items-center gap-1.5 cursor-pointer"
-              >
-                <AxIcon name="delete" className="w-4 h-4" />
-                <span>Delete</span>
-              </button>
-
-              <button
-                onClick={handleCloseInspector}
-                className="ax-pressable px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer"
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 4. SCRATCHPAD FULL-SCREEN ZOOM MODAL */}
-      {zoomScratchpad && (
-        <div
-          onClick={() => setZoomScratchpad(null)}
-          className="fixed inset-0 z-[95] bg-black/80 backdrop-blur-xl flex items-center justify-center p-4"
-        >
+      {/* 5. FULL-VIEWPORT LOCKED SCRATCHPAD ZOOM MODAL */}
+      {zoomScratchpad &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            onClick={e => e.stopPropagation()}
-            className="ax-window max-w-3xl w-full p-4 flex flex-col gap-3"
+            onClick={() => {
+              sound.playModalClose();
+              setZoomScratchpad(null);
+            }}
+            className="ax-locked-modal-backdrop z-[115] flex flex-col"
           >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-white">Scratchpad</h3>
-              <button
-                onClick={() => setZoomScratchpad(null)}
-                className="ax-pressable w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center text-white cursor-pointer"
-              >
-                <AxIcon name="close" className="w-4 h-4" />
-              </button>
+            <div
+              onClick={e => e.stopPropagation()}
+              className="ax-locked-modal-sheet ax-modal-sheet-enter w-full h-[100dvh] max-h-[100dvh] ax-window rounded-none"
+            >
+              <div className="shrink-0 px-5 py-4 border-b ax-border-subtle ax-header-glass flex items-center justify-between">
+                <h3 className="text-sm font-bold ax-text">Scratchpad</h3>
+                <button
+                  onClick={() => {
+                    sound.playModalClose();
+                    setZoomScratchpad(null);
+                  }}
+                  className="ax-pressable min-w-[44px] min-h-[44px] w-11 h-11 sm:w-9 sm:h-9 sm:min-w-[36px] sm:min-h-[36px] rounded-xl ax-well-chip hover:opacity-90 flex items-center justify-center ax-text cursor-pointer"
+                  aria-label="Close"
+                >
+                  <AxIcon name="close" className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="ax-locked-modal-body p-4 flex items-center justify-center">
+                <img
+                  src={zoomScratchpad}
+                  alt="Scratchpad Full"
+                  className="max-w-full max-h-full object-contain rounded-xl border ax-border-glass glass-inner-well"
+                />
+              </div>
             </div>
-            <img
-              src={zoomScratchpad}
-              alt="Scratchpad Full"
-              className="w-full max-h-[75vh] object-contain rounded-xl bg-black/50"
-            />
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

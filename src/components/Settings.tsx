@@ -1,73 +1,102 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { UserSettings } from '../types';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { UserSettings, getLocalDateString } from '../types';
 import { useSubjects } from '../context/SubjectContext';
 import { audioManager } from '../lib/audio';
 import { sound } from '../utils/sound';
 import { AxIcon } from './AxionIcons';
+import { auth, onAuthStateChanged } from '../firebase';
 import {
-  IntervalStep,
-  loadRevisionIntervals,
-  fetchRevisionIntervalsFromFirestore,
-  saveRevisionIntervals,
-  resetRevisionIntervals,
-  suggestIntervalsWithGemini,
+  getSessionGeminiKey,
+  loadGeminiKeyFromFirestore,
+  saveGeminiKeyToFirestore,
+  clearGeminiKeyInFirestore
+} from '../lib/gemini';
+import {
+  IntervalSettings,
+  loadRevisionPolicy,
+  fetchRevisionPolicyFromFirestore,
+  saveRevisionPolicy,
+  resetRevisionPolicy,
+  suggestPolicyWithGemini,
+  getDaysUntilExam,
   applyWallpaperToEnvironment,
   syncSubjectsToFirestore
 } from '../services/settingsService';
+import { MAX_POLICY_STAGES, MAX_STAGE_INTERVAL_DAYS } from '../lib/revision/policy';
+import {
+  WallpaperPalette,
+  loadStoredWallpaperPalette
+} from '../utils/wallpaperPalette';
 
 interface Props {
   userSettings: UserSettings;
   setUserSettings: React.Dispatch<React.SetStateAction<UserSettings>>;
+  surfaceMode: 'dark' | 'light';
+  setSurfaceMode: (val: 'dark' | 'light') => void;
   glassBlur: number;
   setGlassBlur: (val: number) => void;
-  glassOpacity: number;
-  setGlassOpacity: (val: number) => void;
   panelOpacity: number;
   setPanelOpacity: (val: number) => void;
+  bgBrightness: number;
+  setBgBrightness: (val: number) => void;
+  bgGlowEnabled: boolean;
+  setBgGlowEnabled: (val: boolean) => void;
 }
 
 const WALLPAPER_PRESETS = [
   {
     id: 'obsidian-emerald',
     name: 'Emerald Mesh',
-    url: 'radial-gradient(circle at 20% 20%, rgba(16, 185, 129, 0.22) 0%, rgba(14, 116, 144, 0.14) 35%, #060a12 85%)',
+    url: 'radial-gradient(circle at 20% 20%, rgba(16, 185, 129, 0.34) 0%, rgba(14, 116, 144, 0.24) 38%, #060a12 88%)',
     color: '#10b981',
-    previewBg: 'linear-gradient(135deg, #064e3b 0%, #0f172a 55%, #060a12 100%)'
+    previewBg: 'linear-gradient(135deg, #065f46 0%, #0e7490 50%, #060a12 100%)'
   },
   {
     id: 'cobalt-horizon',
     name: 'Cobalt Horizon',
-    url: 'radial-gradient(circle at 80% 15%, rgba(56, 189, 248, 0.22) 0%, rgba(30, 58, 138, 0.16) 40%, #060a12 85%)',
+    url: 'radial-gradient(circle at 80% 15%, rgba(56, 189, 248, 0.34) 0%, rgba(37, 99, 235, 0.24) 42%, #060a12 88%)',
     color: '#38bdf8',
-    previewBg: 'linear-gradient(135deg, #0c4a6e 0%, #0f172a 55%, #060a12 100%)'
+    previewBg: 'linear-gradient(135deg, #0284c7 0%, #1d4ed8 52%, #060a12 100%)'
   },
   {
     id: 'amethyst-void',
-    name: 'Amethyst Void',
-    url: 'radial-gradient(circle at 50% 15%, rgba(168, 85, 247, 0.20) 0%, rgba(15, 23, 42, 0.25) 45%, #060a12 88%)',
+    name: 'Amethyst Dusk',
+    url: 'radial-gradient(circle at 50% 18%, rgba(168, 85, 247, 0.32) 0%, rgba(236, 72, 153, 0.20) 45%, #090d1a 90%)',
     color: '#a855f7',
-    previewBg: 'linear-gradient(135deg, #4c1d95 0%, #0f172a 55%, #060a12 100%)'
+    previewBg: 'linear-gradient(135deg, #7e22ce 0%, #be185d 52%, #090d1a 100%)'
   },
   {
     id: 'amber-dusk',
-    name: 'Amber Dusk',
-    url: 'radial-gradient(circle at 20% 80%, rgba(245, 158, 11, 0.18) 0%, rgba(15, 23, 42, 0.25) 45%, #060a12 88%)',
+    name: 'Solar Amber',
+    url: 'radial-gradient(circle at 25% 75%, rgba(245, 158, 11, 0.30) 0%, rgba(234, 88, 12, 0.22) 45%, #0b0f19 90%)',
     color: '#f59e0b',
-    previewBg: 'linear-gradient(135deg, #78350f 0%, #0f172a 55%, #060a12 100%)'
+    previewBg: 'linear-gradient(135deg, #d97706 0%, #c2410c 52%, #0b0f19 100%)'
+  },
+  {
+    id: 'alpine-mist',
+    name: 'Alpine Mist',
+    url: 'linear-gradient(135deg, #bae6fd 0%, #a7f3d0 48%, #ddd6fe 100%)',
+    color: '#0284c7',
+    previewBg: 'linear-gradient(135deg, #bae6fd 0%, #a7f3d0 50%, #ddd6fe 100%)'
   }
 ];
 
 export default function Settings({
   userSettings,
   setUserSettings,
+  surfaceMode,
+  setSurfaceMode,
   glassBlur,
   setGlassBlur,
-  glassOpacity,
-  setGlassOpacity,
   panelOpacity,
-  setPanelOpacity
+  setPanelOpacity,
+  bgBrightness,
+  setBgBrightness,
+  bgGlowEnabled,
+  setBgGlowEnabled
 }: Props) {
   const { subjects, updateSubjectPreferences } = useSubjects();
+  const todayStr = useMemo(() => getLocalDateString(0), []);
 
   const updateSubject = async (id: string, name: string, color: string) => {
     const updated = subjects.map(s => (s.id === id ? { ...s, name, color } : s));
@@ -76,7 +105,11 @@ export default function Settings({
   };
 
   const addSubject = async (name: string, color: string) => {
-    const id = name.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8) || `sub${Date.now()}`;
+    const baseId = name.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8) || `sub${Date.now()}`;
+    let id = baseId;
+    if (subjects.some(s => s.id === id)) {
+      id = `${baseId.slice(0, 5)}${String(Date.now()).slice(-3)}`;
+    }
     const updated = [
       ...subjects,
       {
@@ -89,57 +122,102 @@ export default function Settings({
       }
     ];
     await updateSubjectPreferences(updated);
+    setUserSettings(prev => ({ ...prev, activeSubjects: updated.map(s => s.id) }));
     await syncSubjectsToFirestore(updated);
   };
 
   const deleteSubject = async (id: string) => {
-    if (['phys', 'chem', 'math', 'bio'].includes(id)) return;
+    if (subjects.length <= 1) return;
     const updated = subjects.filter(s => s.id !== id);
     await updateSubjectPreferences(updated);
+    setUserSettings(prev => ({ ...prev, activeSubjects: updated.map(s => s.id) }));
     await syncSubjectsToFirestore(updated);
   };
 
-  // Wallpaper state
+  // Wallpaper & Extracted Palette State
   const [selectedPresetId, setSelectedPresetId] = useState<string>(() => {
-    const saved = localStorage.getItem('custom_wallpaper_url') || '';
-    if (saved.startsWith('url("data:') || saved.startsWith('data:')) return 'custom';
+    const saved =
+      localStorage.getItem('axion_custom_wallpaper') ||
+      localStorage.getItem('custom_wallpaper_url') ||
+      '';
+    if (!saved) return 'obsidian-emerald';
     const match = WALLPAPER_PRESETS.find(p => p.url === saved);
-    return match ? match.id : 'obsidian-emerald';
+    if (match) return match.id;
+    return 'custom';
   });
   const [customWallpaperPreview, setCustomWallpaperPreview] = useState<string | null>(() => {
-    const saved = localStorage.getItem('custom_wallpaper_url') || '';
-    if (saved.startsWith('url("')) {
-      return saved.slice(5, -2);
-    }
-    if (saved.startsWith('data:')) return saved;
+    const saved =
+      localStorage.getItem('axion_custom_wallpaper') ||
+      localStorage.getItem('custom_wallpaper_url') ||
+      '';
+    const unwrapped = saved.startsWith('url(')
+      ? saved.replace(/^url\(["']?/, '').replace(/["']?\)$/, '')
+      : saved;
+    if (/^(data:image|https?:\/\/|\/)/i.test(unwrapped)) return unwrapped;
     return null;
   });
+  const [wallpaperUrlInput, setWallpaperUrlInput] = useState<string>('');
+  const [activePalette, setActivePalette] = useState<WallpaperPalette>(() =>
+    loadStoredWallpaperPalette()
+  );
 
-  // Gemini API Key State
-  const [geminiApiKey, setGeminiApiKey] = useState<string>(() => {
-    return (
-      (typeof localStorage !== 'undefined' &&
-        (localStorage.getItem('axion_gemini_api_key') ||
-          localStorage.getItem('gemini_api_key'))) ||
-      ''
-    );
-  });
+  useEffect(() => {
+    const onPaletteChange = (e: Event) => {
+      const detail = (e as CustomEvent<WallpaperPalette>).detail;
+      if (detail) setActivePalette(detail);
+    };
+    window.addEventListener('axion-palette-change', onPaletteChange);
+    return () => window.removeEventListener('axion-palette-change', onPaletteChange);
+  }, []);
+
+  // Protected Gemini API Key State (fetched into memory from users/{uid}/secrets/config after Auth; never in localStorage)
+  const [isSignedIn, setIsSignedIn] = useState<boolean>(() => Boolean(auth.currentUser));
+  const [geminiApiKey, setGeminiApiKey] = useState<string>(() => getSessionGeminiKey());
   const [showApiKey, setShowApiKey] = useState(false);
-  const [apiKeySavedStatus, setApiKeySavedStatus] = useState<string | null>(null);
+  const [apiKeyBusy, setApiKeyBusy] = useState(false);
+  const [apiKeyStatus, setApiKeyStatus] = useState<{ text: string; isError?: boolean } | null>(null);
 
-  // 6-Cycle Intervals Matrix State
-  const [intervals, setIntervals] = useState<IntervalStep[]>(() => loadRevisionIntervals());
+  // Exam-Date Dynamic Spaced Repetition Policy State
+  const [policy, setPolicy] = useState<IntervalSettings>(() => loadRevisionPolicy());
   const [isSuggesting, setIsSuggesting] = useState(false);
+  const [suggestError, setSuggestError] = useState<string | null>(null);
+
+  const daysUntilExam = useMemo(
+    () => getDaysUntilExam(policy.targetExamDate, todayStr),
+    [policy.targetExamDate, todayStr]
+  );
 
   useEffect(() => {
     let active = true;
-    fetchRevisionIntervalsFromFirestore().then(loaded => {
-      if (active && loaded && loaded.length > 0) {
-        setIntervals(loaded);
+
+    const hydrate = async (uid?: string) => {
+      const loadedPolicy = await fetchRevisionPolicyFromFirestore();
+      if (active && loadedPolicy) {
+        setPolicy(loadedPolicy);
+      }
+      if (uid) {
+        const key = await loadGeminiKeyFromFirestore(uid);
+        if (active) {
+          setGeminiApiKey(key);
+        }
+      }
+    };
+
+    hydrate(auth.currentUser?.uid);
+
+    const unsubscribe = onAuthStateChanged(auth, user => {
+      if (!active) return;
+      setIsSignedIn(Boolean(user));
+      if (user) {
+        hydrate(user.uid);
+      } else {
+        setGeminiApiKey('');
       }
     });
+
     return () => {
       active = false;
+      unsubscribe();
     };
   }, []);
 
@@ -150,77 +228,220 @@ export default function Settings({
 
   const wallpaperInputRef = useRef<HTMLInputElement>(null);
 
-  const handleSaveGeminiKey = (e: React.FormEvent) => {
+  const handleSaveGeminiKey = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (apiKeyBusy) return;
     sound.playClick();
-    const clean = geminiApiKey.trim();
-    if (clean) {
-      localStorage.setItem('axion_gemini_api_key', clean);
-      localStorage.setItem('gemini_api_key', clean);
-      setApiKeySavedStatus('Saved');
-    } else {
-      localStorage.removeItem('axion_gemini_api_key');
-      localStorage.removeItem('gemini_api_key');
-      setApiKeySavedStatus('Cleared');
+    setApiKeyBusy(true);
+    setApiKeyStatus(null);
+    try {
+      await saveGeminiKeyToFirestore(geminiApiKey);
+      const clean = geminiApiKey.trim();
+      setGeminiApiKey(clean);
+      setApiKeyStatus({ text: clean ? 'Protected' : 'Cleared' });
+      sound.playSuccess();
+      setTimeout(() => setApiKeyStatus(null), 2500);
+    } catch (err: any) {
+      sound.playError();
+      setApiKeyStatus({
+        text: err?.message || 'Unable to save key.',
+        isError: true
+      });
+    } finally {
+      setApiKeyBusy(false);
     }
-    sound.playSuccess();
-    setTimeout(() => setApiKeySavedStatus(null), 2500);
   };
 
-  // Select Preset Wallpaper
-  const handleSelectPreset = (preset: (typeof WALLPAPER_PRESETS)[0]) => {
+  const handleClearGeminiKey = async () => {
+    if (apiKeyBusy) return;
+    sound.playClick();
+    setApiKeyBusy(true);
+    setApiKeyStatus(null);
+    try {
+      await clearGeminiKeyInFirestore();
+      setGeminiApiKey('');
+      setApiKeyStatus({ text: 'Cleared' });
+      setTimeout(() => setApiKeyStatus(null), 2000);
+    } catch (err: any) {
+      sound.playError();
+      setApiKeyStatus({
+        text: err?.message || 'Unable to clear key.',
+        isError: true
+      });
+    } finally {
+      setApiKeyBusy(false);
+    }
+  };
+
+  // Select Preset Wallpaper & Extract Dynamic Color Palette
+  const handleSelectPreset = async (preset: (typeof WALLPAPER_PRESETS)[0]) => {
     sound.playClick();
     setSelectedPresetId(preset.id);
-    applyWallpaperToEnvironment(preset.url, preset.color);
+    const palette = await applyWallpaperToEnvironment(preset.url, preset.color);
+    setActivePalette(palette);
+    setUserSettings(prev => ({
+      ...prev,
+      customWallpaper: preset.url,
+      wallpaperColor: palette.primary
+    }));
   };
 
-  // Upload Custom Wallpaper
+  // Upload Custom Wallpaper & Extract Dynamic Color Palette via <canvas>
   const handleCustomWallpaperUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'];
+    if (!allowedTypes.includes(file.type) || file.size > 4 * 1024 * 1024) {
+      e.target.value = '';
+      return;
+    }
 
     const reader = new FileReader();
-    reader.onload = ev => {
+    reader.onload = async ev => {
       const dataUrl = ev.target?.result;
-      if (typeof dataUrl === 'string') {
+      if (typeof dataUrl === 'string' && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(dataUrl)) {
         setCustomWallpaperPreview(dataUrl);
         setSelectedPresetId('custom');
-        const currentColor = localStorage.getItem('custom_wallpaper_color') || '#10b981';
-        applyWallpaperToEnvironment(dataUrl, currentColor);
+        const palette = await applyWallpaperToEnvironment(dataUrl, activePalette.primary);
+        setActivePalette(palette);
+        setUserSettings(prev => ({
+          ...prev,
+          customWallpaper: dataUrl,
+          wallpaperColor: palette.primary
+        }));
         sound.playSuccess();
       }
     };
     reader.readAsDataURL(file);
   };
 
-  // Inline Edit of an Interval Day in the 8-Cycle Matrix
-  const handleIntervalDayChange = (index: number, newDaysRaw: string) => {
-    const val = Math.max(1, Math.min(999, Number(newDaysRaw) || 1));
-    const next = intervals.map((item, idx) =>
-      idx === index ? { ...item, days: val } : item
-    );
-    setIntervals(saveRevisionIntervals(next));
-  };
-
-  // Reset to Default 8-Cycle Intervals
-  const handleResetDefaultIntervals = () => {
+  // Apply External Wallpaper URL (Graceful CORS palette fallback)
+  const handleApplyWallpaperUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = wallpaperUrlInput.trim();
+    if (!/^https:\/\//i.test(trimmed)) return;
     sound.playClick();
-    setIntervals(resetRevisionIntervals());
+    setCustomWallpaperPreview(trimmed);
+    setSelectedPresetId('custom');
+    const palette = await applyWallpaperToEnvironment(trimmed, activePalette.primary);
+    setActivePalette(palette);
+    setUserSettings(prev => ({
+      ...prev,
+      customWallpaper: trimmed,
+      wallpaperColor: palette.primary
+    }));
+    setWallpaperUrlInput('');
+    sound.playSuccess();
   };
 
-  // Suggest with Gemini
+  const handleSurfaceModeChange = (mode: 'dark' | 'light') => {
+    sound.playToggle();
+    setSurfaceMode(mode);
+    setUserSettings(prev => ({ ...prev, surfaceMode: mode }));
+  };
+
+  const handleBlurChange = (val: number) => {
+    const clamped = Math.max(0, Math.min(40, val));
+    document.documentElement?.style.setProperty('--glass-blur', `${clamped}px`);
+    setGlassBlur(clamped);
+    setUserSettings(prev => ({ ...prev, glassBlur: clamped }));
+  };
+
+  const handlePanelOpacityChange = (val: number) => {
+    const clamped = Math.max(0.25, Math.min(0.95, val));
+    document.documentElement?.style.setProperty('--panel-alpha', String(clamped));
+    setPanelOpacity(clamped);
+    setUserSettings(prev => ({ ...prev, panelAlpha: clamped }));
+  };
+
+  const handleBgBrightnessChange = (val: number) => {
+    const clamped = Math.max(50, Math.min(150, val));
+    document.documentElement?.style.setProperty('--bg-brightness', `${clamped}%`);
+    setBgBrightness(clamped);
+    setUserSettings(prev => ({ ...prev, bgBrightness: clamped }));
+  };
+
+  const handleToggleBgGlow = () => {
+    sound.playToggle();
+    const next = !bgGlowEnabled;
+    setBgGlowEnabled(next);
+    setUserSettings(prev => ({ ...prev, bgGlowEnabled: next }));
+  };
+
+  // Exam-date & dynamic stage handlers
+  const handleExamDateChange = (nextDate: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) return;
+    setSuggestError(null);
+    setPolicy(saveRevisionPolicy({ targetExamDate: nextDate }));
+  };
+
+  const handleStageDayChange = (index: number, rawVal: string) => {
+    const val = Math.max(1, Math.min(MAX_STAGE_INTERVAL_DAYS, Math.round(Number(rawVal) || 1)));
+    const nextStages = policy.stages.map((d, idx) => (idx === index ? val : d));
+    setPolicy(saveRevisionPolicy({ stages: nextStages }));
+  };
+
+  const handleAddStage = () => {
+    if (policy.stages.length >= MAX_POLICY_STAGES) return;
+    sound.playClick();
+    const last = policy.stages[policy.stages.length - 1] || 60;
+    const nextVal = Math.min(MAX_STAGE_INTERVAL_DAYS, Math.max(last + 7, Math.round(last * 1.25)));
+    setPolicy(saveRevisionPolicy({ stages: [...policy.stages, nextVal] }));
+  };
+
+  const handleRemoveStage = (index: number) => {
+    if (policy.stages.length <= 3) return;
+    sound.playClick();
+    const nextStages = policy.stages.filter((_, idx) => idx !== index);
+    setPolicy(saveRevisionPolicy({ stages: nextStages }));
+  };
+
+  const handlePolicyNumberChange = (
+    field:
+      | 'highRetentionMultiplier'
+      | 'masteryRetentionThreshold'
+      | 'advanceRetentionThreshold'
+      | 'holdRetentionThreshold'
+      | 'fragileRetentionThreshold'
+      | 'masteryStageSkip'
+      | 'weakRetentionDropStages'
+      | 'lowRetentionResetStage'
+      | 'preExamCompressionDays'
+      | 'preExamMaxInterval',
+    rawVal: string
+  ) => {
+    const parsed = Number(rawVal);
+    if (!Number.isFinite(parsed)) return;
+    setPolicy(saveRevisionPolicy({ [field]: parsed }));
+  };
+
+  const handleResetDefaultPolicy = () => {
+    sound.playClick();
+    setSuggestError(null);
+    setPolicy(resetRevisionPolicy());
+  };
+
   const handleSuggestWithGemini = async () => {
     if (isSuggesting) return;
     sound.playClick();
     setIsSuggesting(true);
+    setSuggestError(null);
     try {
-      const suggested = await suggestIntervalsWithGemini();
-      setIntervals(suggested);
+      const suggested = await suggestPolicyWithGemini(policy.targetExamDate);
+      setPolicy(suggested);
       sound.playSuccess();
+    } catch (err: any) {
+      sound.playError();
+      setSuggestError(err?.message || 'Unable to generate schedule with Gemini.');
     } finally {
       setIsSuggesting(false);
     }
   };
+
+  const soundVolume =
+    typeof userSettings.soundVolume === 'number' && Number.isFinite(userSettings.soundVolume)
+      ? Math.max(0, Math.min(1, userSettings.soundVolume))
+      : audioManager.volume;
 
   // Toggle UI Sounds
   const toggleUiSounds = () => {
@@ -228,7 +449,14 @@ export default function Settings({
     audioManager.enabled = nextVal;
     localStorage.setItem('axion_ui_sounds', String(nextVal));
     setUserSettings(prev => ({ ...prev, uiSounds: nextVal }));
-    if (nextVal) audioManager.playSuccess();
+    if (nextVal) audioManager.playToggle();
+  };
+
+  // Live Sound Volume (0% to 100%, default 45%)
+  const handleSoundVolumeChange = (percent: number) => {
+    const clamped = Math.max(0, Math.min(100, percent)) / 100;
+    audioManager.volume = clamped;
+    setUserSettings(prev => ({ ...prev, soundVolume: clamped }));
   };
 
   // Add Custom Subject
@@ -242,27 +470,77 @@ export default function Settings({
   };
 
   return (
-    <div className="w-full flex flex-col gap-6 select-none ax-enter">
-      {/* 1. APPEARANCE & ENVIRONMENTAL GLASS */}
-      <section className="axion-surface-l1 p-6 md:p-7 flex flex-col gap-6">
-        <div className="flex items-center justify-between border-b border-white/[0.08] pb-4">
+    <div className="w-full flex flex-col gap-6 select-none">
+      {/* 1. APPEARANCE, SURFACE MODE & WALLPAPER ENGINE */}
+      <section className="axion-surface-l1 p-5 sm:p-6 md:p-7 flex flex-col gap-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b ax-border-subtle pb-4">
           <div className="flex items-center gap-2.5">
-            <AxIcon name="settings" className="w-5 h-5 text-white ax-icon-white" />
-            <h2 className="text-lg font-bold tracking-tight text-white">Appearance</h2>
+            <AxIcon name="settings" className="w-5 h-5 ax-text" />
+            <h2 className="text-lg font-bold tracking-tight ax-text">Appearance</h2>
           </div>
-          <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-mono text-xs font-semibold">
-            Axion Glass
-          </span>
+
+          {/* Surface Mode Segmented Control: Dark Glass vs Light Frosted Glass */}
+          <div
+            className="relative grid grid-cols-2 gap-1 p-1 rounded-xl ax-pill-track border min-w-[236px]"
+            role="group"
+            aria-label="Surface Mode"
+          >
+            <div
+              aria-hidden="true"
+              className="ax-glider-pill absolute top-1 bottom-1 left-1 w-[calc((100%-12px)/2)] rounded-lg ax-accent-pill border pointer-events-none"
+              style={{
+                transform: `translateX(${surfaceMode === 'light' ? 'calc(100% + 4px)' : '0px'})`
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => handleSurfaceModeChange('dark')}
+              className={`relative z-10 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer text-center min-h-[36px] ${
+                surfaceMode === 'dark' ? 'ax-text' : 'ax-text-muted'
+              }`}
+            >
+              Dark Glass
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSurfaceModeChange('light')}
+              className={`relative z-10 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer text-center min-h-[36px] ${
+                surfaceMode === 'light' ? 'ax-text' : 'ax-text-muted'
+              }`}
+            >
+              Light Frosted
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left 7 Cols: Wallpaper Selector & Custom Upload */}
-          <div className="lg:col-span-7 flex flex-col gap-3">
-            <span className="text-xs font-mono uppercase tracking-wider text-slate-400">
-              Wallpaper
-            </span>
+          {/* Left 7 Cols: Wallpaper Selector, Custom Upload, URL Input & Extracted Palette */}
+          <div className="lg:col-span-7 flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-mono uppercase tracking-wider ax-text-muted">
+                Wallpaper
+              </span>
+              <div className="flex items-center gap-2 text-[11px] font-mono ax-text-muted">
+                <span>Palette</span>
+                <span
+                  className="w-3.5 h-3.5 rounded-full border ax-border-glass"
+                  style={{ backgroundColor: activePalette.primary }}
+                  title={`Primary ${activePalette.primary}`}
+                />
+                <span
+                  className="w-3.5 h-3.5 rounded-full border ax-border-glass"
+                  style={{ backgroundColor: activePalette.secondary }}
+                  title={`Secondary ${activePalette.secondary}`}
+                />
+                <span
+                  className="w-3.5 h-3.5 rounded-full border ax-border-glass"
+                  style={{ backgroundColor: activePalette.accent }}
+                  title={`Accent ${activePalette.accent}`}
+                />
+              </div>
+            </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               {WALLPAPER_PRESETS.map(preset => {
                 const isSelected = selectedPresetId === preset.id;
                 return (
@@ -270,22 +548,24 @@ export default function Settings({
                     key={preset.id}
                     type="button"
                     onClick={() => handleSelectPreset(preset)}
-                    className={`group relative h-24 rounded-2xl overflow-hidden cursor-pointer border-2 transition-all ${
-                      isSelected
-                        ? 'border-emerald-500 shadow-[0_0_16px_rgba(16,185,129,0.3)]'
-                        : 'border-white/10 hover:border-white/25 opacity-80 hover:opacity-100'
-                    }`}
+                    className="group relative h-24 rounded-2xl overflow-hidden cursor-pointer border-2"
+                    style={{
+                      borderColor: isSelected ? 'var(--accent-primary)' : 'var(--border-glass)'
+                    }}
                   >
                     <div
-                      className="w-full h-full transition-transform duration-300 group-hover:scale-105"
+                      className="w-full h-full transition-transform duration-150 group-hover:scale-105"
                       style={{ background: preset.previewBg }}
                     />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent flex items-end p-2 justify-between">
-                      <span className="text-[11px] font-medium text-white truncate">
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent flex items-end p-2.5 justify-between">
+                      <span className="text-[11px] font-semibold text-white truncate">
                         {preset.name}
                       </span>
                       {isSelected && (
-                        <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/60"
+                          style={{ backgroundColor: 'var(--accent-primary)' }}
+                        />
                       )}
                     </div>
                   </button>
@@ -296,208 +576,504 @@ export default function Settings({
               <input
                 ref={wallpaperInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/png,image/jpeg,image/webp,image/gif"
                 onChange={handleCustomWallpaperUpload}
                 className="hidden"
               />
               <button
                 type="button"
                 onClick={() => wallpaperInputRef.current?.click()}
-                className={`group relative h-24 rounded-2xl overflow-hidden cursor-pointer border-2 border-dashed flex flex-col items-center justify-center gap-1.5 transition-all ${
-                  selectedPresetId === 'custom'
-                    ? 'border-emerald-500 bg-emerald-500/10'
-                    : 'border-white/15 bg-white/[0.02] hover:bg-white/[0.06] hover:border-emerald-400/50'
-                }`}
+                className="group relative h-24 rounded-2xl overflow-hidden cursor-pointer border-2 border-dashed flex flex-col items-center justify-center gap-1.5"
+                style={{
+                  borderColor:
+                    selectedPresetId === 'custom' ? 'var(--accent-primary)' : 'var(--border-glass)',
+                  backgroundColor:
+                    selectedPresetId === 'custom' ? 'var(--accent-soft)' : 'var(--surface-well-bg)'
+                }}
               >
                 {customWallpaperPreview ? (
                   <>
                     <img
                       src={customWallpaperPreview}
-                      alt="Custom"
-                      className="absolute inset-0 w-full h-full object-cover opacity-70"
+                      alt="Custom Wallpaper"
+                      referrerPolicy="no-referrer"
+                      className="absolute inset-0 w-full h-full object-cover opacity-80"
                     />
-                    <div className="relative z-10 px-2 py-0.5 rounded bg-black/70 text-[10px] font-mono text-emerald-300">
-                      Custom
+                    <div
+                      className="relative z-10 px-2.5 py-0.5 rounded-md text-[10px] font-mono font-bold"
+                      style={{
+                        backgroundColor: 'var(--accent-primary)',
+                        color: 'var(--accent-contrast)'
+                      }}
+                    >
+                      Custom Image
                     </div>
                   </>
                 ) : (
                   <>
-                    <AxIcon
-                      name="plus"
-                      className="w-5 h-5 text-slate-400 group-hover:text-emerald-400"
-                    />
-                    <span className="text-[11px] font-medium text-slate-400 group-hover:text-white">
-                      Upload
-                    </span>
+                    <AxIcon name="plus" className="w-5 h-5 ax-text-muted" />
+                    <span className="text-[11px] font-medium ax-text-secondary">Upload Image</span>
                   </>
                 )}
               </button>
             </div>
+
+            {/* External Image URL Input (Optional CORS-safe Wallpaper Link) */}
+            <form onSubmit={handleApplyWallpaperUrl} className="flex items-center gap-2">
+              <input
+                type="url"
+                value={wallpaperUrlInput}
+                onChange={e => setWallpaperUrlInput(e.target.value)}
+                placeholder="Paste HTTPS wallpaper image URL..."
+                className="flex-1 ios-glass-input px-3.5 py-2 min-h-[44px] text-xs font-mono"
+              />
+              <button
+                type="submit"
+                disabled={!wallpaperUrlInput.trim()}
+                className="ax-pressable ax-accent-btn min-h-[44px] px-4 py-2 rounded-xl text-xs font-bold border cursor-pointer disabled:opacity-40"
+              >
+                Apply
+              </button>
+            </form>
           </div>
 
-          {/* Right 5 Cols: Tactile Sliders (8px pill rail, 20px thumb) */}
+          {/* Right 5 Cols: Live Visual Engine Sliders & Glow Toggle */}
           <div className="lg:col-span-5 axion-surface-l2 p-5 flex flex-col gap-5">
-            {/* Blur Slider */}
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-200">Glass Blur</span>
-                <span className="text-xs font-mono font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20 tabular-nums">
+                <span className="text-xs font-medium ax-text-secondary">Glass Blur</span>
+                <span className="text-xs font-mono font-bold ax-accent-pill px-2 py-0.5 rounded border tabular-nums">
                   {glassBlur}px
                 </span>
               </div>
               <input
                 type="range"
-                min={8}
+                min={0}
                 max={40}
                 step={1}
                 value={glassBlur}
-                onChange={e => setGlassBlur(Number(e.target.value))}
+                onChange={e => handleBlurChange(Number(e.target.value))}
                 className="w-full axion-slider"
               />
             </div>
 
-            {/* Surface Opacity Slider */}
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-200">Surface Opacity</span>
-                <span className="text-xs font-mono font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20 tabular-nums">
+                <span className="text-xs font-medium ax-text-secondary">Panel Opacity</span>
+                <span className="text-xs font-mono font-bold ax-accent-pill px-2 py-0.5 rounded border tabular-nums">
                   {Math.round(panelOpacity * 100)}%
                 </span>
               </div>
               <input
                 type="range"
-                min={0.5}
+                min={0.25}
                 max={0.95}
                 step={0.01}
                 value={panelOpacity}
-                onChange={e => setPanelOpacity(Number(e.target.value))}
+                onChange={e => handlePanelOpacityChange(Number(e.target.value))}
                 className="w-full axion-slider"
               />
             </div>
 
-            {/* Backdrop Vignette Dim Slider */}
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-200">Backdrop Dim</span>
-                <span className="text-xs font-mono font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20 tabular-nums">
-                  {Math.round(glassOpacity * 100)}%
+                <span className="text-xs font-medium ax-text-secondary">Background Brightness</span>
+                <span className="text-xs font-mono font-bold ax-accent-pill px-2 py-0.5 rounded border tabular-nums">
+                  {bgBrightness}%
                 </span>
               </div>
               <input
                 type="range"
-                min={0}
-                max={0.8}
-                step={0.02}
-                value={glassOpacity}
-                onChange={e => setGlassOpacity(Number(e.target.value))}
+                min={50}
+                max={150}
+                step={1}
+                value={bgBrightness}
+                onChange={e => handleBgBrightnessChange(Number(e.target.value))}
                 className="w-full axion-slider"
               />
+            </div>
+
+            <div className="pt-2 border-t ax-border-subtle flex items-center justify-between gap-3">
+              <span className="text-xs font-medium ax-text-secondary">Background Tint / Glow</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={bgGlowEnabled}
+                onClick={handleToggleBgGlow}
+                className={`w-12 h-6 rounded-full p-1 cursor-pointer flex items-center border ax-border-glass ${
+                  bgGlowEnabled ? 'justify-end' : 'justify-start'
+                }`}
+                style={{
+                  backgroundColor: bgGlowEnabled ? 'var(--accent-primary)' : 'var(--surface-well-bg)'
+                }}
+              >
+                <span className="w-4 h-4 rounded-full bg-white shadow" />
+              </button>
             </div>
           </div>
         </div>
       </section>
 
-      {/* 2. INTERACTIVE 8-CYCLE INTERVALS MATRIX */}
-      <section className="axion-surface-l1 p-6 md:p-7 flex flex-col gap-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/[0.08] pb-4">
-          <div className="flex items-center gap-2.5">
-            <AxIcon name="revise" className="w-5 h-5 text-emerald-400" />
-            <h2 className="text-lg font-bold tracking-tight text-white">Intervals</h2>
+      {/* 2. EXAM-DATE DYNAMIC SPACED REPETITION INTERVALS */}
+      <section className="axion-surface-l1 p-5 sm:p-6 md:p-7 flex flex-col gap-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b ax-border-subtle pb-4">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <AxIcon name="revise" className="w-5 h-5" style={{ color: 'var(--accent-primary)' } as any} />
+            <h2 className="text-lg font-bold tracking-tight ax-text">Intervals</h2>
+            <span className="px-2.5 py-0.5 rounded-lg ax-accent-pill border font-mono text-[11px] font-semibold tabular-nums">
+              {policy.stages.length} stages
+            </span>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Target Exam Date Picker */}
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl axion-surface-l2 border ax-border-glass">
+              <label
+                htmlFor="ax-target-exam-date"
+                className="text-[10px] font-mono uppercase tracking-wider ax-text-muted whitespace-nowrap"
+              >
+                Target Exam Date
+              </label>
+              <input
+                id="ax-target-exam-date"
+                type="date"
+                value={policy.targetExamDate}
+                min={todayStr}
+                max="2035-12-31"
+                onChange={e => handleExamDateChange(e.target.value)}
+                className="bg-transparent text-xs font-mono font-semibold ax-text outline-none cursor-pointer"
+                style={{ colorScheme: surfaceMode }}
+              />
+              <span className="px-2 py-0.5 rounded-md ax-accent-pill border font-mono text-[10px] font-bold tabular-nums">
+                {daysUntilExam > 0 ? `${daysUntilExam}d` : 'Today'}
+              </span>
+            </div>
+
             <button
               type="button"
               onClick={handleSuggestWithGemini}
               disabled={isSuggesting}
-              className="ax-tap px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              className="ax-tap ax-accent-pill min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold border flex items-center gap-2 cursor-pointer disabled:opacity-50"
             >
               <AxIcon
                 name="resync"
-                className={`w-3.5 h-3.5 text-emerald-400 ${
-                  isSuggesting ? 'animate-spin' : ''
-                }`}
+                className={`w-3.5 h-3.5 ${isSuggesting ? 'animate-spin' : ''}`}
               />
-              <span>{isSuggesting ? 'Optimizing...' : 'Suggest with Gemini'}</span>
+              <span>{isSuggesting ? 'Generating...' : 'Suggest with Gemini'}</span>
             </button>
 
             <button
               type="button"
-              onClick={handleResetDefaultIntervals}
-              className="ax-tap px-3 py-1.5 rounded-xl text-xs font-mono text-slate-300 bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] cursor-pointer"
+              onClick={handleResetDefaultPolicy}
+              className="ax-tap min-h-[40px] px-3 py-2 rounded-xl text-xs font-mono ax-well-chip cursor-pointer"
             >
-              Default Cycle
+              Reset
             </button>
           </div>
         </div>
 
-        {/* 6-Step Spaced Repetition Timeline Grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-          {intervals.map((step, idx) => {
-            const isMastery = idx === intervals.length - 1;
+        {suggestError && (
+          <div className="px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/30 ax-status-rose text-xs flex items-center justify-between gap-3">
+            <span>{suggestError}</span>
+            <button
+              type="button"
+              onClick={() => setSuggestError(null)}
+              className="ax-status-rose cursor-pointer shrink-0"
+            >
+              <AxIcon name="close" className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {policy.geminiRationale && (
+          <div className="axion-surface-l2 p-4 border flex flex-col gap-2" style={{ borderColor: 'var(--border-tint)' }}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span
+                className="text-[11px] font-mono uppercase tracking-wider font-semibold"
+                style={{ color: 'var(--accent-primary)' }}
+              >
+                Gemini Schedule Strategy
+              </span>
+              <span className="text-[11px] font-mono ax-text-muted tabular-nums">
+                {policy.stages.length} stages • Day {policy.stages[0]} → Day {policy.stages[policy.stages.length - 1]}
+              </span>
+            </div>
+            <p className="text-xs ax-text-secondary leading-relaxed select-text">
+              {policy.geminiRationale}
+            </p>
+          </div>
+        )}
+
+        {/* Dynamic Variable-Length Stage List (supports any count: 6, 12, 20, up to 50 stages) */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2.5">
+          {policy.stages.map((days, idx) => {
+            const isMastery = idx === policy.stages.length - 1;
             const isFirst = idx === 0;
+            const isResetTarget = idx === policy.lowRetentionResetStage;
             return (
               <div
-                key={step.cycle}
-                className={`p-3.5 rounded-xl border flex flex-col items-center text-center relative transition-all ${
-                  isMastery
-                    ? 'bg-emerald-500/[0.08] border-emerald-500/30'
-                    : isFirst
-                    ? 'axion-surface-l2 border-emerald-500/25'
-                    : 'axion-surface-l2'
-                }`}
+                key={`stage-${idx}`}
+                className="group p-3 rounded-xl border flex flex-col items-center text-center relative axion-surface-l2"
+                style={{
+                  borderColor: isMastery || isFirst ? 'var(--border-tint)' : undefined,
+                  backgroundColor: isMastery ? 'var(--accent-soft)' : undefined
+                }}
               >
+                {policy.stages.length > 3 && (
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveStage(idx)}
+                    className="absolute top-1.5 right-1.5 w-6 h-6 rounded-md ax-text-muted hover:text-rose-500 flex items-center justify-center opacity-70 group-hover:opacity-100 cursor-pointer"
+                    title="Remove Stage"
+                  >
+                    <AxIcon name="close" className="w-3 h-3" />
+                  </button>
+                )}
+
                 <span
-                  className={`text-[10px] font-mono uppercase tracking-wider mb-1.5 ${
-                    isMastery ? 'text-emerald-400 font-semibold' : 'text-slate-400'
+                  className={`text-[10px] font-mono uppercase tracking-wider mb-1 ${
+                    isResetTarget ? 'ax-status-amber' : isMastery ? '' : 'ax-text-muted'
                   }`}
+                  style={isMastery ? { color: 'var(--accent-primary)', fontWeight: 600 } : undefined}
                 >
-                  {step.label}
+                  Stage {idx + 1}
                 </span>
 
                 <div className="flex items-baseline justify-center gap-1">
-                  <span className="text-xs font-mono text-slate-400">Day</span>
+                  <span className="text-[11px] font-mono ax-text-muted">Day</span>
                   <input
                     type="number"
                     min={1}
-                    max={999}
-                    value={step.days}
-                    onChange={e => handleIntervalDayChange(idx, e.target.value)}
-                    className={`w-14 bg-transparent text-center font-mono text-lg font-bold outline-none border-b border-transparent focus:border-emerald-400 tabular-nums ${
-                      isMastery ? 'text-emerald-400' : 'text-white'
-                    }`}
+                    max={MAX_STAGE_INTERVAL_DAYS}
+                    value={days}
+                    onChange={e => handleStageDayChange(idx, e.target.value)}
+                    className="w-14 bg-transparent text-center font-mono text-base font-bold outline-none border-b border-transparent tabular-nums ax-text"
+                    style={isMastery ? { color: 'var(--accent-primary)' } : undefined}
                   />
                 </div>
 
                 <div
-                  className={`mt-2.5 w-full h-1 rounded-full ${
-                    isMastery
-                      ? 'bg-emerald-500 shadow-[0_0_8px_#10b981]'
-                      : isFirst
-                      ? 'bg-emerald-500/60'
-                      : 'bg-slate-700'
-                  }`}
+                  className="mt-2 w-full h-1 rounded-full"
+                  style={{
+                    backgroundColor: isMastery || isFirst ? 'var(--accent-primary)' : 'var(--border-glass)'
+                  }}
                 />
               </div>
             );
           })}
+
+          {policy.stages.length < MAX_POLICY_STAGES && (
+            <button
+              type="button"
+              onClick={handleAddStage}
+              className="ax-tap p-3 rounded-xl border-2 border-dashed ax-border-glass ax-well-chip flex flex-col items-center justify-center gap-1 ax-text-muted cursor-pointer min-h-[84px]"
+            >
+              <AxIcon name="plus" className="w-4 h-4" />
+              <span className="text-[11px] font-mono font-semibold">Add Stage</span>
+            </button>
+          )}
+        </div>
+
+        {/* All Linked Revision Engine Parameters */}
+        <div className="flex flex-col gap-3 pt-1">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                Mastery Score
+              </span>
+              <div className="flex items-baseline gap-1">
+                <span className="text-[11px] font-mono ax-text-muted">≥</span>
+                <input
+                  type="number"
+                  min={7.5}
+                  max={10}
+                  step={0.1}
+                  value={policy.masteryRetentionThreshold}
+                  onChange={e => handlePolicyNumberChange('masteryRetentionThreshold', e.target.value)}
+                  className="w-12 bg-transparent text-right font-mono text-sm font-bold ax-status-emerald outline-none border-b border-transparent tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                Advance Score
+              </span>
+              <div className="flex items-baseline gap-1">
+                <span className="text-[11px] font-mono ax-text-muted">≥</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={9}
+                  step={0.1}
+                  value={policy.advanceRetentionThreshold}
+                  onChange={e => handlePolicyNumberChange('advanceRetentionThreshold', e.target.value)}
+                  className="w-12 bg-transparent text-right font-mono text-sm font-bold ax-status-sky outline-none border-b border-transparent tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                Hold Score
+              </span>
+              <div className="flex items-baseline gap-1">
+                <span className="text-[11px] font-mono ax-text-muted">≥</span>
+                <input
+                  type="number"
+                  min={3}
+                  max={7.5}
+                  step={0.1}
+                  value={policy.holdRetentionThreshold}
+                  onChange={e => handlePolicyNumberChange('holdRetentionThreshold', e.target.value)}
+                  className="w-12 bg-transparent text-right font-mono text-sm font-bold ax-status-amber outline-none border-b border-transparent tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                Fragile Score
+              </span>
+              <div className="flex items-baseline gap-1">
+                <span className="text-[11px] font-mono ax-text-muted">≤</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={5.5}
+                  step={0.1}
+                  value={policy.fragileRetentionThreshold}
+                  onChange={e => handlePolicyNumberChange('fragileRetentionThreshold', e.target.value)}
+                  className="w-12 bg-transparent text-right font-mono text-sm font-bold ax-status-rose outline-none border-b border-transparent tabular-nums"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+            <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                High Bonus
+              </span>
+              <div className="flex items-baseline gap-1">
+                <input
+                  type="number"
+                  min={1}
+                  max={2.5}
+                  step={0.05}
+                  value={policy.highRetentionMultiplier}
+                  onChange={e => handlePolicyNumberChange('highRetentionMultiplier', e.target.value)}
+                  className="w-12 bg-transparent text-right font-mono text-sm font-bold ax-status-emerald outline-none border-b border-transparent tabular-nums"
+                />
+                <span className="text-[11px] font-mono ax-text-muted">×</span>
+              </div>
+            </div>
+
+            <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                Mastery Skip
+              </span>
+              <div className="flex items-baseline gap-1">
+                <span className="text-[11px] font-mono ax-text-muted">+</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={3}
+                  step={1}
+                  value={policy.masteryStageSkip}
+                  onChange={e => handlePolicyNumberChange('masteryStageSkip', e.target.value)}
+                  className="w-10 bg-transparent text-right font-mono text-sm font-bold ax-status-emerald outline-none border-b border-transparent tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                Weak Drop
+              </span>
+              <div className="flex items-baseline gap-1">
+                <span className="text-[11px] font-mono ax-text-muted">-</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={4}
+                  step={1}
+                  value={policy.weakRetentionDropStages}
+                  onChange={e => handlePolicyNumberChange('weakRetentionDropStages', e.target.value)}
+                  className="w-10 bg-transparent text-right font-mono text-sm font-bold ax-status-rose outline-none border-b border-transparent tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                Reset Stage
+              </span>
+              <select
+                value={policy.lowRetentionResetStage}
+                onChange={e => handlePolicyNumberChange('lowRetentionResetStage', e.target.value)}
+                className="bg-transparent font-mono text-sm font-bold ax-status-amber outline-none cursor-pointer"
+              >
+                {policy.stages.map((_, idx) => (
+                  <option key={idx} value={idx}>
+                    S{idx + 1}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                Final Stretch
+              </span>
+              <div className="flex items-baseline gap-1">
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  step={1}
+                  value={policy.preExamCompressionDays}
+                  onChange={e => handlePolicyNumberChange('preExamCompressionDays', e.target.value)}
+                  className="w-12 bg-transparent text-right font-mono text-sm font-bold ax-status-sky outline-none border-b border-transparent tabular-nums"
+                />
+                <span className="text-[11px] font-mono ax-text-muted">d</span>
+              </div>
+            </div>
+
+            <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                Max Gap
+              </span>
+              <div className="flex items-baseline gap-1">
+                <input
+                  type="number"
+                  min={1}
+                  max={90}
+                  step={1}
+                  value={policy.preExamMaxInterval}
+                  onChange={e => handlePolicyNumberChange('preExamMaxInterval', e.target.value)}
+                  className="w-12 bg-transparent text-right font-mono text-sm font-bold ax-status-sky outline-none border-b border-transparent tabular-nums"
+                />
+                <span className="text-[11px] font-mono ax-text-muted">d</span>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
       {/* 3. SUBJECTS & AUDIO ROW */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Subjects Customization (8 Cols) */}
-        <section className="lg:col-span-8 axion-surface-l1 p-6 flex flex-col gap-4">
-          <div className="flex items-center justify-between border-b border-white/[0.08] pb-3.5">
+        <section className="lg:col-span-8 axion-surface-l1 p-5 sm:p-6 flex flex-col gap-4">
+          <div className="flex items-center justify-between border-b ax-border-subtle pb-3.5">
             <div className="flex items-center gap-2.5">
-              <AxIcon name="tasks" className="w-5 h-5 text-emerald-400" />
-              <h2 className="text-base font-bold tracking-tight text-white">Subjects</h2>
+              <AxIcon name="tasks" className="w-5 h-5" style={{ color: 'var(--accent-primary)' } as any} />
+              <h2 className="text-base font-bold tracking-tight ax-text">Subjects</h2>
             </div>
 
             <button
               type="button"
               onClick={() => setIsAddSubjectOpen(!isAddSubjectOpen)}
-              className="ax-tap px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-400 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              className="ax-tap ax-accent-pill min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
             >
               <AxIcon name="plus" className="w-3.5 h-3.5" />
               <span>Add Subject</span>
@@ -513,7 +1089,7 @@ export default function Settings({
                 type="color"
                 value={newSubjectColor}
                 onChange={e => setNewSubjectColor(e.target.value)}
-                className="w-8 h-8 rounded-lg bg-transparent border border-white/10 cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-transparent border ax-border-glass cursor-pointer"
               />
               <input
                 type="text"
@@ -521,11 +1097,11 @@ export default function Settings({
                 value={newSubjectName}
                 onChange={e => setNewSubjectName(e.target.value)}
                 placeholder="Subject name..."
-                className="flex-1 ios-glass-input px-3 py-1.5 text-xs text-white"
+                className="flex-1 ios-glass-input px-3 py-1.5 text-xs"
               />
               <button
                 type="submit"
-                className="px-3.5 py-1.5 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs cursor-pointer"
+                className="ax-pressable ax-accent-btn px-3.5 py-2 rounded-xl font-bold text-xs cursor-pointer border"
               >
                 Save
               </button>
@@ -534,7 +1110,7 @@ export default function Settings({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {subjects.map(sub => {
-              const isCore = ['phys', 'chem', 'math', 'bio'].includes(sub.id);
+              const canDelete = subjects.length > 1;
               return (
                 <div
                   key={sub.id}
@@ -545,20 +1121,20 @@ export default function Settings({
                       type="color"
                       value={sub.color}
                       onChange={e => updateSubject(sub.id, sub.name, e.target.value)}
-                      className="w-6 h-6 rounded-md bg-transparent border-0 cursor-pointer shrink-0"
+                      className="w-7 h-7 rounded-md bg-transparent border-0 cursor-pointer shrink-0"
                     />
                     <input
                       type="text"
                       value={sub.name}
                       onChange={e => updateSubject(sub.id, e.target.value, sub.color)}
-                      className="bg-transparent text-xs font-semibold text-white outline-none border-b border-transparent focus:border-emerald-400 truncate w-full"
+                      className="bg-transparent text-xs font-semibold ax-text outline-none border-b border-transparent truncate w-full min-h-[36px]"
                     />
                   </div>
-                  {!isCore && (
+                  {canDelete && (
                     <button
                       type="button"
                       onClick={() => deleteSubject(sub.id)}
-                      className="ax-pressable p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                      className="ax-pressable min-w-[40px] min-h-[40px] p-2 rounded-lg ax-text-muted hover:text-rose-500 cursor-pointer shrink-0 flex items-center justify-center"
                       title="Delete Subject"
                     >
                       <svg className="ax-icon w-4 h-4">
@@ -573,41 +1149,113 @@ export default function Settings({
         </section>
 
         {/* Audio Preferences (4 Cols) */}
-        <section className="lg:col-span-4 axion-surface-l1 p-6 flex flex-col justify-between gap-4">
-          <div className="flex items-center gap-2.5 border-b border-white/[0.08] pb-3.5">
-            <AxIcon name="active" className="w-5 h-5 text-emerald-400" />
-            <h2 className="text-base font-bold tracking-tight text-white">Audio</h2>
+        <section className="lg:col-span-4 axion-surface-l1 p-5 sm:p-6 flex flex-col justify-between gap-4">
+          <div className="flex items-center gap-2.5 border-b ax-border-subtle pb-3.5">
+            <AxIcon name="active" className="w-5 h-5" style={{ color: 'var(--accent-primary)' } as any} />
+            <h2 className="text-base font-bold tracking-tight ax-text">Audio</h2>
           </div>
 
-          <div className="axion-surface-l2 p-4 flex items-center justify-between gap-3 my-auto">
-            <span className="text-xs font-semibold text-white">Tactile Sounds</span>
-            <button
-              type="button"
-              onClick={toggleUiSounds}
-              className={`w-12 h-6 rounded-full p-1 transition-colors cursor-pointer flex items-center ${
-                userSettings.uiSounds !== false
-                  ? 'bg-emerald-500 justify-end'
-                  : 'bg-slate-700 justify-start'
-              }`}
-            >
-              <span className="w-4 h-4 rounded-full bg-white shadow" />
-            </button>
+          <div className="flex flex-col gap-3.5">
+            {/* Tactile Sounds Toggle */}
+            <div className="axion-surface-l2 p-4 flex items-center justify-between gap-3">
+              <span className="text-xs font-semibold ax-text">Tactile Sounds</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={userSettings.uiSounds !== false}
+                onClick={toggleUiSounds}
+                className={`w-12 h-6 rounded-full p-1 cursor-pointer flex items-center border ax-border-glass ${
+                  userSettings.uiSounds !== false ? 'justify-end' : 'justify-start'
+                }`}
+                style={{
+                  backgroundColor:
+                    userSettings.uiSounds !== false
+                      ? 'var(--accent-primary)'
+                      : 'var(--surface-well-bg)'
+                }}
+              >
+                <span className="w-4 h-4 rounded-full bg-white shadow" />
+              </button>
+            </div>
+
+            {/* Sound Volume Slider (0% to 100%, default 45%) */}
+            <div className="axion-surface-l2 p-4 flex flex-col gap-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium ax-text-secondary">Sound Volume</span>
+                <span className="text-xs font-mono font-bold ax-accent-pill px-2 py-0.5 rounded border tabular-nums">
+                  {Math.round(soundVolume * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={Math.round(soundVolume * 100)}
+                onChange={e => handleSoundVolumeChange(Number(e.target.value))}
+                aria-label="Sound Volume"
+                className="w-full axion-slider"
+              />
+            </div>
+
+            {/* Test Sounds Preview Row */}
+            <div className="axion-surface-l2 p-4 flex flex-col gap-2.5">
+              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
+                Test Sounds
+              </span>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => audioManager.playTap(true)}
+                  className="ax-pressable ax-well-chip hover:opacity-90 min-h-[40px] px-2.5 py-2 rounded-xl text-xs font-semibold ax-text cursor-pointer"
+                >
+                  Tap
+                </button>
+                <button
+                  type="button"
+                  onClick={() => audioManager.playLogSave(true)}
+                  className="ax-pressable ax-well-chip hover:opacity-90 min-h-[40px] px-2.5 py-2 rounded-xl text-xs font-semibold ax-text cursor-pointer"
+                >
+                  Log Save
+                </button>
+                <button
+                  type="button"
+                  onClick={() => audioManager.playMilestone(true)}
+                  className="ax-pressable ax-accent-pill border hover:opacity-90 min-h-[40px] px-2.5 py-2 rounded-xl text-xs font-semibold cursor-pointer"
+                >
+                  Milestone
+                </button>
+              </div>
+            </div>
           </div>
         </section>
       </div>
 
-      {/* 4. GEMINI API KEY */}
-      <section className="axion-surface-l1 p-6 md:p-7 flex flex-col gap-5">
-        <div className="flex items-center justify-between border-b border-white/[0.08] pb-4">
+      {/* 4. GEMINI API KEY (Owner-Protected Firestore Vault, Memory-Only Runtime) */}
+      <section className="axion-surface-l1 p-5 sm:p-6 md:p-7 flex flex-col gap-5">
+        <div className="flex items-center justify-between border-b ax-border-subtle pb-4">
           <div className="flex items-center gap-2.5">
-            <AxIcon name="chat" className="w-5 h-5 text-white ax-icon-white" />
-            <h2 className="text-lg font-bold tracking-tight text-white">Gemini API</h2>
+            <AxIcon name="chat" className="w-5 h-5 ax-text" />
+            <h2 className="text-lg font-bold tracking-tight ax-text">Gemini API</h2>
           </div>
-          {apiKeySavedStatus && (
-            <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 font-mono text-xs font-semibold animate-pulse">
-              {apiKeySavedStatus}
-            </span>
-          )}
+          <div className="flex items-center gap-2">
+            {!isSignedIn && (
+              <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 ax-status-amber font-mono text-xs font-semibold">
+                Sign In
+              </span>
+            )}
+            {apiKeyStatus && (
+              <span
+                className={`px-2.5 py-1 rounded-lg border font-mono text-xs font-semibold ${
+                  apiKeyStatus.isError
+                    ? 'bg-rose-500/15 border-rose-500/30 ax-status-rose'
+                    : 'ax-accent-pill'
+                }`}
+              >
+                {apiKeyStatus.text}
+              </span>
+            )}
+          </div>
         </div>
 
         <form onSubmit={handleSaveGeminiKey} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
@@ -616,13 +1264,14 @@ export default function Settings({
               type={showApiKey ? 'text' : 'password'}
               value={geminiApiKey}
               onChange={e => setGeminiApiKey(e.target.value)}
-              placeholder="Enter your Gemini API key (AIzaSy...)"
-              className="w-full ios-glass-input px-4 py-2.5 pr-20 text-xs text-white placeholder-slate-500 font-mono"
+              disabled={!isSignedIn || apiKeyBusy}
+              placeholder={isSignedIn ? 'Enter Gemini API key (AIza...)' : 'Sign in under Account first'}
+              className="w-full ios-glass-input px-4 py-2.5 pr-20 text-xs font-mono disabled:opacity-50"
             />
             <button
               type="button"
               onClick={() => setShowApiKey(!showApiKey)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-[11px] font-mono cursor-pointer"
+              className="absolute right-3 top-1/2 -translate-y-1/2 ax-text-muted text-[11px] font-mono cursor-pointer"
             >
               {showApiKey ? 'Hide' : 'Show'}
             </button>
@@ -631,22 +1280,17 @@ export default function Settings({
           <div className="flex items-center gap-2">
             <button
               type="submit"
-              className="ax-pressable px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer shadow-[0_0_16px_rgba(16,185,129,0.30)]"
+              disabled={!isSignedIn || apiKeyBusy}
+              className="ax-pressable ax-accent-btn px-5 py-2.5 min-h-[44px] rounded-xl font-bold text-xs cursor-pointer border disabled:opacity-40"
             >
-              Save Key
+              {apiKeyBusy ? 'Saving...' : 'Save Key'}
             </button>
             {geminiApiKey && (
               <button
                 type="button"
-                onClick={() => {
-                  setGeminiApiKey('');
-                  localStorage.removeItem('axion_gemini_api_key');
-                  localStorage.removeItem('gemini_api_key');
-                  sound.playClick();
-                  setApiKeySavedStatus('Cleared');
-                  setTimeout(() => setApiKeySavedStatus(null), 2000);
-                }}
-                className="ax-pressable px-3 py-2.5 rounded-xl bg-white/[0.05] hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 border border-white/[0.08] text-xs cursor-pointer"
+                disabled={!isSignedIn || apiKeyBusy}
+                onClick={handleClearGeminiKey}
+                className="ax-pressable ax-well-chip px-3 py-2.5 min-h-[44px] rounded-xl hover:text-rose-500 text-xs cursor-pointer disabled:opacity-40"
               >
                 Clear
               </button>

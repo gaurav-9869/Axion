@@ -1,8 +1,10 @@
 import React, { useState, useMemo, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { LogItem, PlanItem, getLocalDateString } from '../types';
 import { useSubjects } from '../context/SubjectContext';
 import { AxIcon } from './AxionIcons';
 import { sound } from '../utils/sound';
+import { useViewportProfile, useModalViewportGuard } from '../hooks/useViewportProfile';
 import {
   buildRevisionTopicGroups,
   queueTopicForToday,
@@ -28,6 +30,9 @@ export default function Revision({
   setMorningPlan
 }: RevisionProps) {
   const { subjects, getSubjectConfig } = useSubjects();
+  const profile = useViewportProfile();
+  const isMobile = profile === 'mobile';
+  const isLandscape = profile === 'landscape';
   const todayDateStr = useMemo(() => getLocalDateString(0), []);
 
   // Filter & Search States
@@ -43,8 +48,9 @@ export default function Revision({
     return () => window.removeEventListener('axion-intervals-updated', onIntervalsUpdated);
   }, []);
 
-  // Selected Topic Key for Right-Pane Inspector
+  // Selected Topic Key for Details Inspector (Modal defaults strictly to false)
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [isDetailsModalOpen, setIsDetailsModalOpen] = useState(false);
 
   // Multi-Select Merge State
   const [selectedForMerge, setSelectedForMerge] = useState<string[]>([]);
@@ -56,8 +62,12 @@ export default function Revision({
   const [exitingTopicKeys, setExitingTopicKeys] = useState<Record<string, boolean>>({});
   const [exitingSessionIds, setExitingSessionIds] = useState<Record<string, boolean>>({});
 
-  // Full-Screen Scratchpad Zoom Preview
+  // Full-Screen Scratchpad Zoom Preview (defaults strictly to null)
   const [previewImage, setPreviewImage] = useState<string | null>(null);
+
+  // Strictly close Topic Details sheet and scratchpad zoom on tab switch, screen rotation, resize, or Escape
+  useModalViewportGuard(isDetailsModalOpen, () => setIsDetailsModalOpen(false));
+  useModalViewportGuard(Boolean(previewImage), () => setPreviewImage(null));
 
   // Build Adaptive Topic Groups
   const allGroups = useMemo(
@@ -98,20 +108,25 @@ export default function Revision({
     if (group.isQueuedToday || isProcessing) return;
     setIsProcessing(true);
     try {
-      sound.playClick();
       const updatedPlan = await queueTopicForToday(group, currentPlan, todayDateStr);
       setMorningPlan(updatedPlan);
-      sound.playSuccess();
+      sound.playTap();
     } finally {
       setIsProcessing(false);
     }
   };
 
-  // Delete Entire Topic Group (Slide-Collapse Exit over 200ms)
+  // Delete Entire Topic Group (Slide-Collapse Exit over 180ms)
   const handleDeleteTopicGroup = (group: RevisionTopicGroup, e: React.MouseEvent) => {
     e.stopPropagation();
     if (isProcessing || exitingTopicKeys[group.key]) return;
-    sound.playClick();
+    const isMasteredChapter =
+      group.stageIndex >= Math.max(0, group.totalStages - 1) && group.averageRetention >= 8;
+    if (isMasteredChapter) {
+      sound.playMilestone();
+    } else {
+      sound.playTap();
+    }
     setExitingTopicKeys(prev => ({ ...prev, [group.key]: true }));
     setSelectedForMerge(prev => prev.filter(k => k !== group.key));
 
@@ -131,10 +146,10 @@ export default function Revision({
         });
         setIsProcessing(false);
       }
-    }, 200);
+    }, 180);
   };
 
-  // Delete Single Historical Session inside Details Inspector (Slide-Collapse Exit over 200ms)
+  // Delete Single Historical Session inside Details Inspector (Slide-Collapse Exit over 180ms)
   const handleDeleteSingleSession = (sessionId: string) => {
     if (isProcessing || exitingSessionIds[sessionId]) return;
     sound.playClick();
@@ -153,13 +168,13 @@ export default function Revision({
         });
         setIsProcessing(false);
       }
-    }, 200);
+    }, 180);
   };
 
   // Toggle Topic Selection via Checkbox
   const toggleSelectForMerge = (key: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    sound.playClick();
+    sound.playToggle();
     setSelectedForMerge(prev => {
       const next = prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key];
       if (next.length >= 2) {
@@ -175,7 +190,7 @@ export default function Revision({
     });
   };
 
-  // Execute Topic Consolidation Merge with 300ms Dissolve Flash
+  // Execute Topic Consolidation Merge
   const handleExecuteMerge = async () => {
     if (selectedForMerge.length < 2 || isProcessing) return;
     const groupsToMerge = allGroups.filter(g => selectedForMerge.includes(g.key));
@@ -206,7 +221,7 @@ export default function Revision({
       setMergedTargetName('');
       setSelectedKey(targetKey);
       setRecentlyMergedKey(targetKey);
-      sound.playChime();
+      sound.playLogSave();
       setTimeout(() => setRecentlyMergedKey(null), 450);
     } finally {
       setIsProcessing(false);
@@ -216,157 +231,465 @@ export default function Revision({
   const renderUrgencyPill = (urgency: RevisionTopicGroup['urgency']) => {
     if (urgency === 'Overdue') {
       return (
-        <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase tracking-wider bg-rose-500/15 text-rose-400 border border-rose-500/30">
+        <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase tracking-wider bg-rose-500/15 ax-status-rose border border-rose-500/30">
           Overdue
         </span>
       );
     }
     if (urgency === 'Due Today') {
       return (
-        <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase tracking-wider bg-amber-500/15 text-amber-400 border border-amber-500/30">
+        <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase tracking-wider bg-amber-500/15 ax-status-amber border border-amber-500/30">
           Due Today
         </span>
       );
     }
     return (
-      <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+      <span className="ax-accent-pill border px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase tracking-wider">
         Upcoming
       </span>
     );
   };
 
+  const renderDetailsInspectorBody = () => {
+    if (!activeGroup) {
+      return (
+        <div className="axion-surface-l2 py-12 px-4 flex flex-col items-center justify-center text-center gap-2">
+          <AxIcon name="notes" className="w-5 h-5 ax-text-muted" />
+          <p className="text-xs font-mono ax-text-muted">Select a topic to inspect</p>
+        </div>
+      );
+    }
+
+    return (
+      <div key={activeGroup.key} className="ax-inspector-drift flex flex-col gap-4">
+        {/* Active Topic Header Box */}
+        <div className="axion-surface-l2 p-4 flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase"
+              style={{
+                color: getSubjectConfig(activeGroup.subject).color,
+                backgroundColor: `${getSubjectConfig(activeGroup.subject).color}18`
+              }}
+            >
+              {getSubjectConfig(activeGroup.subject).name}
+            </span>
+            {renderUrgencyPill(activeGroup.urgency)}
+          </div>
+          <h3 className="text-base font-bold ax-text leading-snug">
+            {activeGroup.topic}
+          </h3>
+          {activeGroup.chapter && (
+            <span className="text-xs font-mono ax-text-muted">
+              {activeGroup.chapter}
+            </span>
+          )}
+        </div>
+
+        {/* 2x2 Summary Metrics Grid */}
+        <div className="grid grid-cols-2 gap-3">
+          <div className="axion-surface-l2 p-3.5 flex flex-col gap-1">
+            <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+              Total Time
+            </span>
+            <span className="text-lg font-bold font-mono ax-text tabular-nums">
+              {activeGroup.totalStudyMins + activeGroup.totalPracticeMins}m
+            </span>
+          </div>
+
+          <div className="axion-surface-l2 p-3.5 flex flex-col gap-1">
+            <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+              Sessions
+            </span>
+            <span className="text-lg font-bold font-mono ax-text tabular-nums">
+              {activeGroup.sessionCount}
+            </span>
+          </div>
+
+          <div className="axion-surface-l2 p-3.5 flex flex-col gap-1">
+            <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+              Avg Score
+            </span>
+            <span className="text-lg font-bold font-mono ax-status-emerald tabular-nums">
+              {activeGroup.averageRetention}/10
+            </span>
+          </div>
+
+          <div className="axion-surface-l2 p-3.5 flex flex-col gap-1">
+            <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+              Next Interval
+            </span>
+            <span className="text-lg font-bold font-mono ax-status-sky tabular-nums">
+              +{activeGroup.intervalDays}d
+            </span>
+          </div>
+        </div>
+
+        {/* Chronological Session History Sub-Header */}
+        <div className="flex items-center justify-between pt-1">
+          <h4 className="text-xs font-bold uppercase tracking-wider ax-text-secondary">
+            History
+          </h4>
+          <span className="text-[11px] font-mono ax-text-muted tabular-nums">
+            {activeGroup.sessions.length} entries
+          </span>
+        </div>
+
+        {/* Session History Cards */}
+        <div className="flex flex-col gap-2.5">
+          {activeGroup.sessions.map(session => {
+            const dateLabel = session.timestamp
+              ? getLocalDateString(0, new Date(session.timestamp))
+              : todayDateStr;
+            const modeColor =
+              session.sessionType === 'Study'
+                ? '#38bdf8'
+                : session.sessionType === 'Exercise'
+                ? '#f43f5e'
+                : '#10b981';
+            const isSessionExiting = Boolean(exitingSessionIds[session.id]);
+
+            return (
+              <div
+                key={session.id}
+                className={`axion-surface-l2 p-3.5 flex flex-col gap-2.5 ${
+                  isSessionExiting ? 'ax-item-exit' : ''
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="px-2 py-0.5 rounded text-[10px] font-mono font-bold border"
+                      style={{
+                        color: modeColor,
+                        borderColor: `${modeColor}40`,
+                        backgroundColor: `${modeColor}15`
+                      }}
+                    >
+                      {session.sessionType}
+                    </span>
+                    <span className="text-xs font-mono ax-text-secondary tabular-nums">
+                      {dateLabel}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteSingleSession(session.id)}
+                    className={`ax-pressable rounded-lg ax-text-muted hover:ax-status-rose hover:bg-rose-500/10 cursor-pointer flex items-center justify-center ${
+                      isMobile ? 'min-w-[44px] min-h-[44px] p-2.5' : 'p-1.5'
+                    }`}
+                    title="Delete Session"
+                  >
+                    <svg className="ax-icon w-3.5 h-3.5">
+                      <use href="#ax-delete" />
+                    </svg>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono ax-text-secondary tabular-nums">
+                  <span className="ax-well-chip px-2 py-0.5 rounded">
+                    {session.activeMins || 0}m
+                  </span>
+                  {session.mcqCount && session.mcqCount > 0 ? (
+                    <span className="ax-well-chip px-2 py-0.5 rounded ax-status-amber">
+                      {session.mcqCount} MCQs
+                    </span>
+                  ) : null}
+                  {session.startPage !== undefined && session.endPage !== undefined ? (
+                    <span className="ax-well-chip px-2 py-0.5 rounded ax-status-sky">
+                      Pgs {session.startPage}–{session.endPage}
+                    </span>
+                  ) : null}
+                  {session.retentionScore ? (
+                    <span className="ax-accent-pill border px-2 py-0.5 rounded">
+                      {session.retentionScore}/10
+                    </span>
+                  ) : null}
+                </div>
+
+                {(session.notes || session.frictionAnalysis) && (
+                  <p className="text-xs ax-text-secondary glass-inner-well p-2.5 rounded-lg leading-relaxed">
+                    {session.notes || session.frictionAnalysis}
+                  </p>
+                )}
+
+                {session.scratchpadImage && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sound.playModalOpen();
+                      setPreviewImage(session.scratchpadImage!);
+                    }}
+                    className="ax-pressable relative group overflow-hidden rounded-lg border ax-border-glass h-20 w-full glass-inner-well cursor-pointer"
+                  >
+                    <img
+                      src={session.scratchpadImage}
+                      alt="Scratchpad"
+                      className="w-full h-full object-cover opacity-85 group-hover:opacity-100 transition-opacity"
+                    />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
   return (
-    <div className="w-full select-none ax-enter pb-16">
-      {/* 12-COLUMN DUAL-PANE MASTER-DETAIL WORKSPACE (7 / 5 SPLIT) */}
-      <div className="grid grid-cols-12 gap-5 items-start">
-        {/* LEFT PANE (7 Columns on Desktop): Queue */}
-        <section className="col-span-12 lg:col-span-7 axion-surface-l1 p-5 md:p-6 flex flex-col gap-4">
-          {/* Header Row: 1-2 Words Maximum + Item Badge + Clear Selection / Assistant */}
-          <div className="flex items-center justify-between gap-3 mb-1">
-            <div className="flex items-center gap-2.5">
-              <h2 className="text-base font-bold tracking-tight text-white">Revision</h2>
-              <span className="text-xs font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-lg tabular-nums">
-                {filteredGroups.length}
-              </span>
-            </div>
+    <div
+      className={`w-full flex-1 min-h-0 flex flex-col select-none ${
+        isMobile ? 'overflow-y-auto overscroll-contain pb-24' : 'h-full overflow-hidden'
+      }`}
+    >
+      {/* WORKSPACE LAYOUT:
+          - Landscape (Xiaomi Pad 8 Landscape ~1067x712 & Desktop): 12-Col Dual-Pane (7 / 5) with independent inner scrolling
+          - Portrait / Split-Screen: Single-column inner scroll queue + locked 100dvh Topic Details sheet
+          - Mobile: Single scroll flow where ONLY the search bar line sticks at top-0 */}
+      <div
+        className={
+          isMobile
+            ? 'flex flex-col'
+            : `flex-1 min-h-0 overflow-hidden ${
+                isLandscape ? 'grid grid-cols-12 gap-4' : 'flex flex-col'
+              }`
+        }
+      >
+        {/* LEFT / PRIMARY PANE */}
+        <section
+          className={`${
+            isLandscape ? 'col-span-7 h-full' : isMobile ? '' : 'flex-1'
+          } axion-surface-l1 flex flex-col ${isMobile ? '' : 'min-h-0 overflow-hidden'}`}
+        >
+          {isMobile ? (
+            <>
+              {/* Mobile Title & Assistant Row (Scrolls away naturally) */}
+              <div className="px-3 pt-3 pb-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <h2 className="text-base font-bold tracking-tight ax-text">Revision</h2>
+                  <span className="text-xs font-mono ax-accent-pill border px-2.5 py-0.5 rounded-lg tabular-nums">
+                    {filteredGroups.length}
+                  </span>
+                </div>
 
-            <div className="flex items-center gap-2">
-              {selectedForMerge.length > 0 && (
-                <button
-                  onClick={() => {
-                    sound.playClick();
-                    setSelectedForMerge([]);
-                    setMergedTargetName('');
-                  }}
-                  className="ax-pressable px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border cursor-pointer bg-white/[0.06] hover:bg-white/[0.12] border-white/[0.1] text-slate-200"
-                >
-                  <span>Clear ({selectedForMerge.length})</span>
-                </button>
-              )}
+                <div className="flex items-center gap-2 shrink-0">
+                  {selectedForMerge.length > 0 && (
+                    <button
+                      onClick={() => {
+                        sound.playClick();
+                        setSelectedForMerge([]);
+                        setMergedTargetName('');
+                      }}
+                      className="ax-pressable px-3 min-h-[44px] py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border cursor-pointer ax-well-chip hover:opacity-90"
+                    >
+                      <span>Clear ({selectedForMerge.length})</span>
+                    </button>
+                  )}
 
-              <button
-                onClick={() => {
-                  sound.playClick();
-                  window.dispatchEvent(new CustomEvent('axion-toggle-chatbot'));
-                }}
-                className="ax-pressable px-3.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border cursor-pointer bg-emerald-500/20 border-emerald-500/40 text-emerald-400 shadow-[0_0_16px_rgba(16,185,129,0.25)]"
-                title="Assistant"
-              >
-                <AxIcon name="chat" className="w-4 h-4 text-white ax-icon-white" />
-                <span>Assistant</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Filter Row: Search Input + Urgency Dropdown + Status Dropdown */}
-          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-            <div className="ax-search-shell sm:col-span-5 relative rounded-xl">
-              <div className="ax-search-icon absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none flex items-center justify-center">
-                <AxIcon name="search" className="w-4 h-4" />
+                  <button
+                    onClick={() => {
+                      window.dispatchEvent(new CustomEvent('axion-toggle-chatbot'));
+                    }}
+                    className="ax-pressable px-3.5 min-h-[44px] py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border cursor-pointer ax-accent-pill"
+                    title="Assistant"
+                  >
+                    <AxIcon name="chat" className="w-4 h-4" />
+                    <span>Assistant</span>
+                  </button>
+                </div>
               </div>
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                placeholder="Search topics..."
-                className="w-full bg-transparent pl-9 pr-8 py-2 text-xs text-white placeholder-slate-500 outline-none"
-              />
-              {searchQuery && (
-                <button
-                  onClick={() => setSearchQuery('')}
-                  className="ax-clear-btn absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
-                >
-                  <AxIcon name="close" className="w-4 h-4" />
-                </button>
-              )}
-            </div>
 
-            <div className="sm:col-span-4">
-              <select
-                value={urgencyFilter}
-                onChange={e => setUrgencyFilter(e.target.value as UrgencyFilter)}
-                className="ios-glass-input w-full px-3 py-2 text-xs font-semibold text-slate-200 cursor-pointer"
-              >
-                <option value="All" className="bg-slate-900">
-                  All Urgencies ▾
-                </option>
-                <option value="Overdue" className="bg-slate-900">
-                  Overdue
-                </option>
-                <option value="Due Today" className="bg-slate-900">
-                  Due Today
-                </option>
-                <option value="Upcoming" className="bg-slate-900">
-                  Upcoming
-                </option>
-              </select>
-            </div>
-
-            <div className="sm:col-span-3 flex gap-2">
-              <select
-                value={statusFilter}
-                onChange={e => setStatusFilter(e.target.value as 'All' | 'Queued' | 'Pending')}
-                className="ios-glass-input w-full px-3 py-2 text-xs font-semibold text-slate-200 cursor-pointer"
-              >
-                <option value="All" className="bg-slate-900">
-                  All ▾
-                </option>
-                <option value="Pending" className="bg-slate-900">
-                  Pending
-                </option>
-                <option value="Queued" className="bg-slate-900">
-                  Queued
-                </option>
-              </select>
-
-              <select
-                value={subjectFilter}
-                onChange={e => setSubjectFilter(e.target.value)}
-                className="ios-glass-input w-24 shrink-0 px-2.5 py-2 text-xs font-semibold text-slate-200 cursor-pointer hidden xl:block"
-              >
-                <option value="All" className="bg-slate-900">
-                  Subj ▾
-                </option>
-                {subjects.map(s => (
-                  <option key={s.id} value={s.id} className="bg-slate-900">
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* Topic Queue Cards */}
-          {filteredGroups.length === 0 ? (
-            <div className="axion-surface-l2 py-12 px-4 flex flex-col items-center justify-center text-center gap-2.5">
-              <div className="w-10 h-10 rounded-xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-center text-slate-400">
-                <AxIcon name="revise" className="w-5 h-5" />
+              {/* Mobile: ONLY Search Bar Line Freezes at Top */}
+              <div className="sticky top-0 z-20 mx-2 px-2 py-1.5 rounded-2xl ax-sticky-search-bar">
+                <div className="ax-search-shell relative w-full rounded-xl">
+                  <div className="ax-search-icon absolute left-3 top-1/2 -translate-y-1/2 ax-text-muted pointer-events-none flex items-center justify-center">
+                    <AxIcon name="search" className="w-4 h-4" />
+                  </div>
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={e => setSearchQuery(e.target.value)}
+                    placeholder="Search topics..."
+                    className="w-full bg-transparent pl-9 pr-9 text-xs ax-text placeholder:opacity-55 outline-none min-h-[44px] py-2"
+                  />
+                  {searchQuery && (
+                    <button
+                      onClick={() => setSearchQuery('')}
+                      className="ax-clear-btn absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center ax-text-muted hover:opacity-100 cursor-pointer"
+                    >
+                      <AxIcon name="close" className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
               </div>
-              <p className="text-xs font-mono text-slate-400">No topics match filters</p>
-            </div>
+
+              {/* Mobile Filter Selects (Scrolls away naturally below the sticky search line) */}
+              <div className="px-3 pt-2.5 pb-1 grid grid-cols-3 gap-1.5">
+                <select
+                  value={urgencyFilter}
+                  onChange={e => setUrgencyFilter(e.target.value as UrgencyFilter)}
+                  className="ios-glass-input w-full px-2 min-h-[44px] py-2 text-xs font-semibold ax-text cursor-pointer"
+                >
+                  <option value="All">Urgency ▾</option>
+                  <option value="Overdue">Overdue</option>
+                  <option value="Due Today">Due Today</option>
+                  <option value="Upcoming">Upcoming</option>
+                </select>
+
+                <select
+                  value={statusFilter}
+                  onChange={e => setStatusFilter(e.target.value as 'All' | 'Queued' | 'Pending')}
+                  className="ios-glass-input w-full px-2 min-h-[44px] py-2 text-xs font-semibold ax-text cursor-pointer"
+                >
+                  <option value="All">Status ▾</option>
+                  <option value="Pending">Pending</option>
+                  <option value="Queued">Queued</option>
+                </select>
+
+                <select
+                  value={subjectFilter}
+                  onChange={e => setSubjectFilter(e.target.value)}
+                  className="ios-glass-input w-full px-2 min-h-[44px] py-2 text-xs font-semibold ax-text cursor-pointer"
+                >
+                  <option value="All">Subject ▾</option>
+                  {subjects.map(s => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </>
           ) : (
-            <div className="flex flex-col gap-3 max-h-[68vh] overflow-y-auto pr-1">
-              {filteredGroups.map(group => {
+            /* Tablet & Landscape Sticky Pinned Header, Search & Filter Controls */
+            <div
+              className={`sticky top-0 z-20 shrink-0 border-b ax-border-subtle ax-header-glass flex flex-col gap-3 ${
+                isLandscape ? 'p-5 pb-3.5' : 'p-4 pb-3'
+              }`}
+            >
+              {/* Header Row */}
+              <div className="flex items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <h2 className="text-base font-bold tracking-tight ax-text">Revision</h2>
+                  <span className="text-xs font-mono ax-accent-pill border px-2.5 py-0.5 rounded-lg tabular-nums">
+                    {filteredGroups.length}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {selectedForMerge.length > 0 && (
+                    <button
+                      onClick={() => {
+                        sound.playClick();
+                        setSelectedForMerge([]);
+                        setMergedTargetName('');
+                      }}
+                      className="ax-pressable px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border cursor-pointer ax-well-chip hover:opacity-90"
+                    >
+                      <span>Clear ({selectedForMerge.length})</span>
+                    </button>
+                  )}
+
+                  <button
+                    onClick={() => {
+                      window.dispatchEvent(new CustomEvent('axion-toggle-chatbot'));
+                    }}
+                    className="ax-pressable px-3.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border cursor-pointer ax-accent-pill"
+                    title="Assistant"
+                  >
+                    <AxIcon name="chat" className="w-4 h-4" />
+                    <span>Assistant</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Filter Row: Search Input + Urgency + Status + Subject */}
+              <div className="grid grid-cols-12 gap-2">
+                <div className="ax-search-shell relative rounded-xl col-span-5">
+                  <div className="ax-search-icon absolute left-3 top-1/2 -translate-y-1/2 ax-text-muted pointer-events-none flex items-center justify-center">
+                    <AxIcon name="search" className="w-4 h-4" />
+                  </div>
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={e => setSearchQuery(e.target.value)}
+                    placeholder="Search topics..."
+                    className="w-full bg-transparent pl-9 pr-9 py-2 text-xs ax-text placeholder:opacity-55 outline-none"
+                  />
+                  {searchQuery && (
+                    <button
+                      onClick={() => setSearchQuery('')}
+                      className="ax-clear-btn absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center ax-text-muted hover:opacity-100 cursor-pointer"
+                    >
+                      <AxIcon name="close" className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="col-span-7 grid grid-cols-12 gap-2">
+                  <div className="col-span-5">
+                    <select
+                      value={urgencyFilter}
+                      onChange={e => setUrgencyFilter(e.target.value as UrgencyFilter)}
+                      className="ios-glass-input w-full px-3 py-2 text-xs font-semibold ax-text cursor-pointer"
+                    >
+                      <option value="All">All Urgencies ▾</option>
+                      <option value="Overdue">Overdue</option>
+                      <option value="Due Today">Due Today</option>
+                      <option value="Upcoming">Upcoming</option>
+                    </select>
+                  </div>
+
+                  <div className="col-span-4">
+                    <select
+                      value={statusFilter}
+                      onChange={e => setStatusFilter(e.target.value as 'All' | 'Queued' | 'Pending')}
+                      className="ios-glass-input w-full px-3 py-2 text-xs font-semibold ax-text cursor-pointer"
+                    >
+                      <option value="All">All ▾</option>
+                      <option value="Pending">Pending</option>
+                      <option value="Queued">Queued</option>
+                    </select>
+                  </div>
+
+                  <div className="col-span-3">
+                    <select
+                      value={subjectFilter}
+                      onChange={e => setSubjectFilter(e.target.value)}
+                      className="ios-glass-input w-full px-2.5 py-2 text-xs font-semibold ax-text cursor-pointer"
+                    >
+                      <option value="All">Subj ▾</option>
+                      {subjects.map(s => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Topic Queue Cards (Inner scroll on Tablet/Landscape; unified outer scroll on Mobile) */}
+          <div
+            className={
+              isMobile
+                ? 'p-3 flex flex-col gap-3'
+                : 'flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col gap-3 p-4 lg:p-5 pb-20'
+            }
+          >
+            {filteredGroups.length === 0 ? (
+              <div className="axion-surface-l2 py-12 px-4 flex flex-col items-center justify-center text-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl ax-well-chip flex items-center justify-center ax-text-muted">
+                  <AxIcon name="revise" className="w-5 h-5" />
+                </div>
+                <p className="text-xs font-mono ax-text-muted">No topics match filters</p>
+              </div>
+            ) : (
+              filteredGroups.map(group => {
                 const subConfig = getSubjectConfig(group.subject);
                 const isSelected = activeGroup?.key === group.key;
                 const isCheckedForMerge = selectedForMerge.includes(group.key);
@@ -377,36 +700,45 @@ export default function Revision({
                   <div
                     key={group.key}
                     onClick={() => {
-                      sound.playClick();
                       setSelectedKey(group.key);
+                      if (!isLandscape) {
+                        sound.playModalOpen();
+                        setIsDetailsModalOpen(true);
+                      } else {
+                        sound.playTap();
+                      }
                     }}
-                    className={`ax-card p-4 flex flex-col gap-3 cursor-pointer ${
+                    className={`ax-card p-3.5 sm:p-4 flex flex-col gap-3 cursor-pointer ${
                       isExiting ? 'ax-item-exit' : ''
-                    } ${isRecentlyMerged ? 'ax-merge-flash' : ''} ${
-                      isSelected
-                        ? 'border-emerald-500/45 bg-emerald-500/[0.06]'
-                        : ''
-                    } ${
+                    } ${isRecentlyMerged ? 'ax-merge-flash' : ''}`}
+                    style={
                       isCheckedForMerge
-                        ? 'border-emerald-400/60 bg-emerald-500/[0.10]'
-                        : ''
-                    }`}
+                        ? {
+                            borderColor: 'var(--accent-primary)',
+                            backgroundColor: 'var(--accent-soft)'
+                          }
+                        : isSelected && isLandscape
+                        ? { borderColor: 'var(--border-tint)' }
+                        : undefined
+                    }
                   >
-                    {/* Top Row: Multi-Select Checkbox, Subject Pill, Chapter, Urgency Pill, #ax-delete */}
+                    {/* Top Row */}
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap min-w-0">
                         <button
                           type="button"
                           onClick={e => toggleSelectForMerge(group.key, e)}
-                          className={`ax-pressable w-5 h-5 rounded-md border flex items-center justify-center shrink-0 cursor-pointer ${
+                          className={`ax-pressable rounded-md border flex items-center justify-center shrink-0 cursor-pointer ${
+                            isMobile ? 'w-10 h-10 min-w-[44px] min-h-[44px]' : 'w-6 h-6'
+                          } ${
                             isCheckedForMerge
-                              ? 'ax-checkbox-checked bg-emerald-500 border-emerald-500 text-slate-950'
-                              : 'border-white/25 bg-white/[0.04] hover:border-emerald-400'
+                              ? 'ax-checkbox-checked ax-accent-btn'
+                              : 'ax-well-chip'
                           }`}
                           title="Select to Merge"
                         >
                           {isCheckedForMerge && (
-                            <AxIcon name="tick" className="w-3.5 h-3.5 text-slate-950" />
+                            <AxIcon name="tick" className="w-3.5 h-3.5" />
                           )}
                         </button>
 
@@ -422,19 +754,21 @@ export default function Revision({
                         </span>
 
                         {group.chapter && (
-                          <span className="text-xs font-mono text-slate-400 truncate">
+                          <span className="text-xs font-mono ax-text-muted truncate">
                             {group.chapter}
                           </span>
                         )}
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0">
                         {renderUrgencyPill(group.urgency)}
 
                         <button
                           type="button"
                           onClick={e => handleDeleteTopicGroup(group, e)}
-                          className="ax-pressable p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                          className={`ax-pressable rounded-lg ax-text-muted hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer flex items-center justify-center ${
+                            isMobile ? 'min-w-[44px] min-h-[44px] p-2.5' : 'p-1.5'
+                          }`}
                           title="Delete"
                         >
                           <svg className="ax-icon w-4 h-4">
@@ -444,53 +778,63 @@ export default function Revision({
                       </div>
                     </div>
 
-                    {/* Middle Row: Topic Name (16px bold white) */}
+                    {/* Middle Row: Topic Name */}
                     <div className="flex items-center justify-between gap-3">
-                      <h3 className="text-[16px] font-bold text-white leading-snug truncate">
+                      <h3 className="text-[15px] sm:text-[16px] font-bold ax-text leading-snug truncate">
                         {group.topic}
                       </h3>
-                      <span className="text-xs font-mono text-slate-400 tabular-nums shrink-0">
+                      <span className="text-xs font-mono ax-text-muted tabular-nums shrink-0">
                         Due {group.nextReviewDate}
                       </span>
                     </div>
 
                     {/* Bottom Row: Tabular Metadata + Queue Button */}
-                    <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-white/[0.06]">
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-300 tabular-nums">
-                        <span className="px-2 py-0.5 rounded bg-black/30 border border-white/[0.05]">
+                    <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t ax-border-subtle">
+                      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-[11px] font-mono ax-text-secondary tabular-nums">
+                        <span className="px-2 py-0.5 rounded ax-well-chip">
                           Study: {group.totalStudyMins}m
                         </span>
-                        <span className="px-2 py-0.5 rounded bg-black/30 border border-white/[0.05]">
+                        <span className="px-2 py-0.5 rounded ax-well-chip">
                           Practice: {group.totalPracticeMins}m
                         </span>
                         {group.totalMcqs > 0 && (
-                          <span className="px-2 py-0.5 rounded bg-black/30 border border-white/[0.05] text-amber-400">
+                          <span className="px-2 py-0.5 rounded ax-well-chip ax-status-amber">
                             {group.totalMcqs} MCQs
                           </span>
                         )}
                         {group.pageRange && (
-                          <span className="px-2 py-0.5 rounded bg-black/30 border border-white/[0.05] text-sky-400">
+                          <span className="px-2 py-0.5 rounded ax-well-chip ax-status-sky">
                             Pgs {group.pageRange}
                           </span>
                         )}
-                        <span className="px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 font-semibold">
+                        <span className="px-2 py-0.5 rounded ax-accent-pill border font-semibold">
                           Retention: {group.averageRetention.toFixed(1)} / 10
                         </span>
+                        <span className="px-2 py-0.5 rounded ax-well-chip ax-status-sky font-semibold">
+                          Stage {group.stageIndex + 1}/{group.totalStages}
+                        </span>
+                        {group.isCompressed && (
+                          <span className="px-2 py-0.5 rounded ax-well-chip ax-status-amber font-semibold">
+                            Final Stretch
+                          </span>
+                        )}
                       </div>
 
                       <button
                         type="button"
                         onClick={e => handleQueueTopic(group, e)}
                         disabled={group.isQueuedToday || isProcessing}
-                        className={`ax-pressable px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 ${
+                        className={`ax-pressable rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 border ${
+                          isMobile ? 'min-h-[44px] px-4 py-2' : 'px-3 py-1.5'
+                        } ${
                           group.isQueuedToday
-                            ? 'bg-white/[0.06] text-slate-400 border border-white/[0.08] cursor-default'
-                            : 'bg-[#10b981] hover:bg-emerald-400 text-slate-950 font-bold shadow-[0_0_16px_rgba(16,185,129,0.3)]'
+                            ? 'ax-well-chip ax-text-muted cursor-default'
+                            : 'ax-accent-btn font-bold'
                         }`}
                       >
                         {group.isQueuedToday ? (
                           <>
-                            <AxIcon name="tick" className="w-3.5 h-3.5 text-emerald-400" />
+                            <AxIcon name="tick" className="w-3.5 h-3.5 ax-status-emerald" />
                             <span>Queued</span>
                           </>
                         ) : (
@@ -503,254 +847,159 @@ export default function Revision({
                     </div>
                   </div>
                 );
-              })}
-            </div>
-          )}
-        </section>
-
-        {/* RIGHT PANE (5 Columns on Desktop): Details Inspector */}
-        <aside className="col-span-12 lg:col-span-5 axion-surface-l1 p-5 md:p-6 flex flex-col gap-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-bold tracking-tight text-white">Details</h2>
-            {activeGroup && (
-              <span className="text-xs font-mono text-emerald-400 tabular-nums">
-                +{activeGroup.intervalDays}d cycle
-              </span>
+              })
             )}
           </div>
+        </section>
 
-          {!activeGroup ? (
-            <div className="axion-surface-l2 py-12 px-4 flex flex-col items-center justify-center text-center gap-2">
-              <AxIcon name="notes" className="w-5 h-5 text-slate-500" />
-              <p className="text-xs font-mono text-slate-400">Select a topic to inspect</p>
-            </div>
-          ) : (
-            <div key={activeGroup.key} className="ax-inspector-drift flex flex-col gap-4">
-              {/* Active Topic Header Box */}
-              <div className="axion-surface-l2 p-4 flex flex-col gap-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span
-                    className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase"
-                    style={{
-                      color: getSubjectConfig(activeGroup.subject).color,
-                      backgroundColor: `${getSubjectConfig(activeGroup.subject).color}18`
-                    }}
-                  >
-                    {getSubjectConfig(activeGroup.subject).name}
-                  </span>
-                  {renderUrgencyPill(activeGroup.urgency)}
-                </div>
-                <h3 className="text-base font-bold text-white leading-snug">
-                  {activeGroup.topic}
-                </h3>
-                {activeGroup.chapter && (
-                  <span className="text-xs font-mono text-slate-400">
-                    {activeGroup.chapter}
-                  </span>
-                )}
-              </div>
-
-              {/* 2x2 Summary Metrics Grid */}
-              <div className="grid grid-cols-2 gap-3">
-                <div className="axion-surface-l2 p-3.5 flex flex-col gap-1">
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                    Total Time
-                  </span>
-                  <span className="text-lg font-bold font-mono text-white tabular-nums">
-                    {activeGroup.totalStudyMins + activeGroup.totalPracticeMins}m
-                  </span>
-                </div>
-
-                <div className="axion-surface-l2 p-3.5 flex flex-col gap-1">
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                    Sessions
-                  </span>
-                  <span className="text-lg font-bold font-mono text-white tabular-nums">
-                    {activeGroup.sessionCount}
-                  </span>
-                </div>
-
-                <div className="axion-surface-l2 p-3.5 flex flex-col gap-1">
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                    Avg Score
-                  </span>
-                  <span className="text-lg font-bold font-mono text-emerald-400 tabular-nums">
-                    {activeGroup.averageRetention}/10
-                  </span>
-                </div>
-
-                <div className="axion-surface-l2 p-3.5 flex flex-col gap-1">
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                    Next Interval
-                  </span>
-                  <span className="text-lg font-bold font-mono text-sky-400 tabular-nums">
-                    +{activeGroup.intervalDays}d
-                  </span>
-                </div>
-              </div>
-
-              {/* Chronological Session History Sub-Header (1 Word) */}
-              <div className="flex items-center justify-between pt-1">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                  History
-                </h4>
-                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                  {activeGroup.sessions.length} entries
+        {/* RIGHT PANE (Landscape Only): Pinned Header + Inner-Only Scrollable Details Inspector */}
+        {isLandscape && (
+          <aside className="col-span-5 h-full min-h-0 axion-surface-l1 flex flex-col overflow-hidden">
+            <div className="sticky top-0 z-20 shrink-0 px-5 py-4 border-b ax-border-subtle ax-header-glass flex items-center justify-between">
+              <h2 className="text-base font-bold tracking-tight ax-text">Details</h2>
+              {activeGroup && (
+                <span className="text-xs font-mono ax-status-emerald tabular-nums">
+                  S{activeGroup.stageIndex + 1}/{activeGroup.totalStages} • +{activeGroup.intervalDays}d
                 </span>
-              </div>
-
-              {/* Session History Cards */}
-              <div className="flex flex-col gap-2.5 max-h-[42vh] overflow-y-auto pr-1">
-                {activeGroup.sessions.map(session => {
-                  const dateLabel = session.timestamp
-                    ? getLocalDateString(0, new Date(session.timestamp))
-                    : todayDateStr;
-                  const modeColor =
-                    session.sessionType === 'Study'
-                      ? '#38bdf8'
-                      : session.sessionType === 'Exercise'
-                      ? '#f43f5e'
-                      : '#10b981';
-                  const isSessionExiting = Boolean(exitingSessionIds[session.id]);
-
-                  return (
-                    <div
-                      key={session.id}
-                      className={`axion-surface-l2 p-3.5 flex flex-col gap-2.5 ${
-                        isSessionExiting ? 'ax-item-exit' : ''
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className="px-2 py-0.5 rounded text-[10px] font-mono font-bold border"
-                            style={{
-                              color: modeColor,
-                              borderColor: `${modeColor}40`,
-                              backgroundColor: `${modeColor}15`
-                            }}
-                          >
-                            {session.sessionType}
-                          </span>
-                          <span className="text-xs font-mono text-slate-300 tabular-nums">
-                            {dateLabel}
-                          </span>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteSingleSession(session.id)}
-                          className="ax-pressable p-1 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
-                          title="Delete Session"
-                        >
-                          <svg className="ax-icon w-3.5 h-3.5">
-                            <use href="#ax-delete" />
-                          </svg>
-                        </button>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-300 tabular-nums">
-                        <span className="px-2 py-0.5 rounded bg-black/30">
-                          {session.activeMins || 0}m
-                        </span>
-                        {session.mcqCount && session.mcqCount > 0 ? (
-                          <span className="px-2 py-0.5 rounded bg-black/30 text-amber-400">
-                            {session.mcqCount} MCQs
-                          </span>
-                        ) : null}
-                        {session.startPage !== undefined && session.endPage !== undefined ? (
-                          <span className="px-2 py-0.5 rounded bg-black/30 text-sky-400">
-                            Pgs {session.startPage}–{session.endPage}
-                          </span>
-                        ) : null}
-                        {session.retentionScore ? (
-                          <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400">
-                            {session.retentionScore}/10
-                          </span>
-                        ) : null}
-                      </div>
-
-                      {(session.notes || session.frictionAnalysis) && (
-                        <p className="text-xs text-slate-300 bg-black/25 p-2.5 rounded-lg border border-white/[0.05] leading-relaxed">
-                          {session.notes || session.frictionAnalysis}
-                        </p>
-                      )}
-
-                      {session.scratchpadImage && (
-                        <button
-                          type="button"
-                          onClick={() => setPreviewImage(session.scratchpadImage!)}
-                          className="ax-pressable relative group overflow-hidden rounded-lg border border-white/10 h-20 w-full bg-black/40 cursor-pointer"
-                        >
-                          <img
-                            src={session.scratchpadImage}
-                            alt="Scratchpad"
-                            className="w-full h-full object-cover opacity-85 group-hover:opacity-100 transition-opacity"
-                          />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+              )}
             </div>
-          )}
-        </aside>
+
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 pb-20">
+              {renderDetailsInspectorBody()}
+            </div>
+          </aside>
+        )}
       </div>
 
-      {/* ANCHORED BOTTOM MERGE PILL ([ X Selected | Merge Sessions ]) */}
+      {/* FULL-VIEWPORT LOCKED TOPIC DETAILS SHEET (Portrait / Split-Screen / Mobile — Defaults strictly to closed) */}
+      {!isLandscape &&
+        isDetailsModalOpen &&
+        activeGroup &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="ax-locked-modal-backdrop z-[100] flex justify-end items-end sm:items-stretch">
+            <div
+              className="absolute inset-0"
+              onClick={() => {
+                sound.playModalClose();
+                setIsDetailsModalOpen(false);
+              }}
+            />
+            <div
+              onClick={e => e.stopPropagation()}
+              className="ax-locked-modal-sheet ax-modal-sheet-enter relative z-10 w-full sm:w-[460px] rounded-none sm:rounded-l-[24px] ax-window border-l ax-border-glass ax-text"
+            >
+              {/* Pinned Details Header */}
+              <div className="shrink-0 px-4 py-3.5 border-b ax-border-subtle ax-header-glass flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playModalClose();
+                    setIsDetailsModalOpen(false);
+                  }}
+                  className="ax-pressable min-h-[44px] px-3 py-2 rounded-xl ax-well-chip hover:opacity-90 border text-xs font-semibold ax-text flex items-center gap-1.5 cursor-pointer"
+                >
+                  <AxIcon name="chevron-left" className="w-4 h-4" />
+                  <span>Back</span>
+                </button>
+                <div className="flex items-center gap-2 min-w-0">
+                  <h3 className="text-sm font-bold ax-text">Topic Details</h3>
+                  <span className="text-[11px] font-mono ax-status-emerald tabular-nums shrink-0">
+                    S{activeGroup.stageIndex + 1}/{activeGroup.totalStages} • +{activeGroup.intervalDays}d
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playModalClose();
+                    setIsDetailsModalOpen(false);
+                  }}
+                  className="ax-pressable min-w-[44px] min-h-[44px] w-11 h-11 rounded-xl ax-well-chip hover:opacity-90 flex items-center justify-center ax-text-secondary hover:opacity-100 cursor-pointer"
+                  aria-label="Close"
+                >
+                  <AxIcon name="close" className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Inner-Only Scrollable Details Content */}
+              <div className="ax-locked-modal-body p-4 pb-8">
+                {renderDetailsInspectorBody()}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* ANCHORED BOTTOM MERGE PILL */}
       {selectedForMerge.length >= 2 && (
-        <div className="fixed bottom-20 md:bottom-6 left-1/2 z-[85] axion-capsule-l3 ax-merge-bar px-5 py-3 flex flex-wrap items-center gap-3 shadow-2xl border border-emerald-500/40">
-          <span className="text-xs font-mono font-bold text-emerald-400 tabular-nums">
+        <div
+          className={`fixed left-1/2 z-[85] max-w-[calc(100vw-1.5rem)] axion-capsule-l3 ax-merge-bar px-4 py-2.5 flex flex-wrap items-center justify-center gap-2.5 shadow-2xl border ${
+            isMobile ? 'bottom-[68px]' : 'bottom-5'
+          }`}
+          style={{ borderColor: 'var(--border-tint)' }}
+        >
+          <span className="text-xs font-mono font-bold ax-status-emerald tabular-nums">
             {selectedForMerge.length} Selected
           </span>
-          <span className="text-white/20">|</span>
+          <span className="ax-text-muted opacity-40">|</span>
           <input
             type="text"
             value={mergedTargetName}
             onChange={e => setMergedTargetName(e.target.value)}
             placeholder="Unified topic title..."
-            className="ios-glass-input px-3 py-1.5 text-xs text-white placeholder-slate-400 w-44 sm:w-60"
+            className="ios-glass-input px-3 py-1.5 min-h-[38px] text-xs ax-text placeholder:opacity-55 w-40 sm:w-56"
           />
           <button
             type="button"
             onClick={handleExecuteMerge}
             disabled={isProcessing}
-            className="ax-pressable px-4 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer flex items-center gap-1.5"
+            className="ax-pressable min-h-[40px] px-4 py-1.5 rounded-full ax-accent-btn border font-bold text-xs cursor-pointer flex items-center gap-1.5"
           >
-            <AxIcon name="merge" className="w-3.5 h-3.5 text-slate-950" />
+            <AxIcon name="merge" className="w-3.5 h-3.5" />
             <span>{isProcessing ? 'Merging...' : 'Merge Sessions'}</span>
           </button>
         </div>
       )}
 
-      {/* SCRATCHPAD FULL-SCREEN ZOOM MODAL */}
-      {previewImage && (
-        <div
-          onClick={() => setPreviewImage(null)}
-          className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-xl flex items-center justify-center p-4"
-        >
+      {/* FULL-VIEWPORT LOCKED SCRATCHPAD ZOOM MODAL */}
+      {previewImage &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            onClick={e => e.stopPropagation()}
-            className="ax-window max-w-3xl w-full p-4 flex flex-col gap-3"
+            onClick={() => {
+              sound.playModalClose();
+              setPreviewImage(null);
+            }}
+            className="ax-locked-modal-backdrop z-[115] flex flex-col"
           >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-white">Scratchpad</h3>
-              <button
-                onClick={() => setPreviewImage(null)}
-                className="ax-pressable w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center text-white cursor-pointer"
-              >
-                <AxIcon name="close" className="w-4 h-4" />
-              </button>
+            <div
+              onClick={e => e.stopPropagation()}
+              className="ax-locked-modal-sheet ax-modal-sheet-enter w-full h-[100dvh] max-h-[100dvh] ax-window rounded-none"
+            >
+              <div className="shrink-0 px-5 py-4 border-b ax-border-subtle ax-header-glass flex items-center justify-between">
+                <h3 className="text-sm font-bold ax-text">Scratchpad</h3>
+                <button
+                  onClick={() => {
+                    sound.playModalClose();
+                    setPreviewImage(null);
+                  }}
+                  className="ax-pressable min-w-[44px] min-h-[44px] w-11 h-11 sm:w-9 sm:h-9 sm:min-w-[36px] sm:min-h-[36px] rounded-xl ax-well-chip hover:opacity-90 flex items-center justify-center ax-text cursor-pointer"
+                  aria-label="Close"
+                >
+                  <AxIcon name="close" className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="ax-locked-modal-body p-4 flex items-center justify-center">
+                <img
+                  src={previewImage}
+                  alt="Scratchpad Full"
+                  className="max-w-full max-h-full object-contain rounded-xl border ax-border-glass glass-inner-well"
+                />
+              </div>
             </div>
-            <img
-              src={previewImage}
-              alt="Scratchpad Full"
-              className="w-full max-h-[75vh] object-contain rounded-xl bg-black/50"
-            />
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

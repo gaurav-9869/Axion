@@ -1,21 +1,107 @@
 /* ============================================================================
- * AXION OS MASTER DESIGN TOKENS & KINETIC ENGINE
+ * AXION OS MASTER DESIGN TOKENS, SURFACE ENGINE & GPU MOTION PRIMITIVES
  * ============================================================================ */
 
 :root {
-  --ease-axion: cubic-bezier(0.16, 1, 0.3, 1);
-  --ax-ease: cubic-bezier(0.16, 1, 0.3, 1);
-  --ax-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  /* Canonical Easing & Motion Tokens */
+  --ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-axion: var(--ease-standard);
+  --ax-ease: var(--ease-standard);
+  --ax-spring: var(--ease-standard);
 
-  /* Spatial Surface Elevation Hierarchy */
-  --ax-surface-l1: rgba(13, 19, 31, 0.82);
-  --ax-surface-l2: rgba(18, 25, 40, 0.65);
-  --ax-surface-l3: rgba(18, 26, 45, 0.95);
-  --ax-surface-l4: rgba(10, 14, 26, 0.94);
+  /* Live Settings-Controlled Visual Engine Tokens */
+  --glass-blur: 24px;
+  --panel-alpha: 0.72;
+  --bg-brightness: 100%;
 
-  --ax-border-hairline: rgba(255, 255, 255, 0.08);
-  --ax-border-subtle: rgba(255, 255, 255, 0.06);
-  --ax-shadow-l1: 0 20px 48px -12px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  /* Dynamic Wallpaper-Extracted Color Tokens */
+  --accent-primary: #10b981;
+  --accent-secondary: #0ea5e9;
+  --accent-soft: rgba(16, 185, 129, 0.16);
+  --accent-contrast: #020617;
+  --border-tint: rgba(16, 185, 129, 0.34);
+  --chart-accent: #10b981;
+  --theme-primary: var(--accent-primary);
+
+  /* Dark Glass Surface Mode (Default) */
+  --surface-l1-rgb: 13, 19, 31;
+  --surface-l2-rgb: 18, 25, 40;
+  --surface-l3-rgb: 20, 29, 48;
+  --surface-modal-rgb: 12, 18, 30;
+  --surface-header-bg: rgba(8, 12, 22, 0.24);
+  --surface-well-bg: rgba(9, 13, 24, 0.48);
+  --surface-well-focus-bg: rgba(9, 13, 24, 0.76);
+  --surface-pill-track: rgba(6, 10, 18, 0.36);
+
+  /* Typography & Legibility Ink */
+  --ink-primary: #f8fafc;
+  --ink-secondary: #cbd5e1;
+  --ink-muted: #94a3b8;
+
+  /* Hairline Borders & Scrim */
+  --border-glass: rgba(255, 255, 255, 0.10);
+  --border-glass-subtle: rgba(255, 255, 255, 0.06);
+  --border-glass-hover: rgba(255, 255, 255, 0.18);
+  --scrim-bg: radial-gradient(
+    ellipse at center,
+    rgba(8, 14, 26, 0.14) 0%,
+    rgba(6, 10, 20, 0.48) 100%
+  );
+  --backdrop-scrim: rgba(6, 10, 18, 0.56);
+  --select-option-bg: #0f172a;
+  --slider-rail-bg: rgba(30, 41, 59, 0.85);
+  --slider-thumb-ring: #0d131f;
+
+  /* Adaptive Semantic Status Ink */
+  --status-emerald: #34d399;
+  --status-sky: #38bdf8;
+  --status-amber: #fbbf24;
+  --status-rose: #fb7185;
+}
+
+/* Light Frosted Glass Surface Mode (#1e293b high-legibility dark ink) */
+:root[data-surface-mode="light"] {
+  --surface-l1-rgb: 248, 250, 252;
+  --surface-l2-rgb: 255, 255, 255;
+  --surface-l3-rgb: 241, 245, 249;
+  --surface-modal-rgb: 248, 250, 252;
+  --surface-header-bg: rgba(255, 255, 255, 0.34);
+  --surface-well-bg: rgba(255, 255, 255, 0.58);
+  --surface-well-focus-bg: rgba(255, 255, 255, 0.90);
+  --surface-pill-track: rgba(226, 232, 240, 0.68);
+
+  --ink-primary: #1e293b;
+  --ink-secondary: #334155;
+  --ink-muted: #475569;
+
+  --border-glass: rgba(15, 23, 42, 0.12);
+  --border-glass-subtle: rgba(15, 23, 42, 0.08);
+  --border-glass-hover: rgba(15, 23, 42, 0.22);
+  --scrim-bg: radial-gradient(
+    ellipse at center,
+    rgba(255, 255, 255, 0.06) 0%,
+    rgba(226, 232, 240, 0.28) 100%
+  );
+  --backdrop-scrim: rgba(15, 23, 42, 0.35);
+  --select-option-bg: #f8fafc;
+  --slider-rail-bg: rgba(148, 163, 184, 0.45);
+  --slider-thumb-ring: #f8fafc;
+
+  --status-emerald: #047857;
+  --status-sky: #0369a1;
+  --status-amber: #b45309;
+  --status-rose: #be123c;
+}
+
+:root[data-surface-mode="light"] select option {
+  background-color: #f8fafc;
+  color: #1e293b;
+}
+
+:root[data-surface-mode="dark"] select option,
+:root:not([data-surface-mode="light"]) select option {
+  background-color: #0f172a;
+  color: #f8fafc;
 }
 
 /* 1. Root Transparency Mandate */
@@ -23,35 +109,104 @@ html,
 body,
 #root {
   background: transparent !important;
+  color: var(--ink-primary);
 }
 
-/* 2. Universal Tactile Press (Scale Compression) */
-.ax-pressable,
-.ax-tap,
-button:not(:disabled) {
-  transition:
-    transform 140ms var(--ease-axion),
-    opacity 140ms ease,
-    background-color 140ms var(--ease-axion),
-    border-color 140ms var(--ease-axion),
-    box-shadow 140ms var(--ease-axion),
-    color 140ms var(--ease-axion);
+/* 2. Semantic Theme Utility Classes */
+.ax-text {
+  color: var(--ink-primary);
 }
 
-.ax-pressable:active,
-.ax-tap:active,
-button:active:not(:disabled) {
-  transform: scale(0.965) !important;
+.ax-text-secondary {
+  color: var(--ink-secondary);
+}
+
+.ax-text-muted {
+  color: var(--ink-muted);
+}
+
+.ax-border-glass {
+  border-color: var(--border-glass);
+}
+
+.ax-border-subtle {
+  border-color: var(--border-glass-subtle);
+}
+
+.ax-header-glass {
+  background: var(--surface-header-bg);
+  border-color: var(--border-glass-subtle);
+}
+
+.ax-pill-track {
+  background: var(--surface-pill-track);
+  border-color: var(--border-glass);
+}
+
+.ax-well-chip {
+  background: var(--surface-well-bg);
+  border: 1px solid var(--border-glass-subtle);
+  color: var(--ink-secondary);
+}
+
+.ax-accent-btn {
+  background-color: var(--accent-primary);
+  color: var(--accent-contrast);
+  border-color: var(--border-tint);
+}
+
+.ax-accent-btn:hover:not(:disabled) {
   opacity: 0.92;
 }
 
-/* 3. Segmented Pill Glider (Hardware-Accelerated) */
+.ax-accent-pill {
+  background-color: var(--accent-soft);
+  border-color: var(--border-tint);
+  color: var(--accent-primary);
+}
+
+.ax-status-emerald {
+  color: var(--status-emerald);
+}
+
+.ax-status-sky {
+  color: var(--status-sky);
+}
+
+.ax-status-amber {
+  color: var(--status-amber);
+}
+
+.ax-status-rose {
+  color: var(--status-rose);
+}
+
+/* 3. Standardized GPU-Accelerated Interactive Control Motion
+ *    Press scale(0.97) over 120ms, hover color/border 160ms; NO backdrop-filter or box-shadow transitions. */
+.ax-pressable,
+.ax-tap,
+button {
+  transition:
+    transform 120ms var(--ease-standard),
+    background-color 160ms var(--ease-standard),
+    border-color 160ms var(--ease-standard),
+    color 160ms var(--ease-standard),
+    opacity 160ms var(--ease-standard);
+}
+
+.ax-pressable:active:not(:disabled),
+.ax-tap:active:not(:disabled),
+button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* 4. Segmented Pill Glider (GPU transform only) */
 .ax-glider-pill {
-  transition: transform 220ms var(--ease-axion), background-color 220ms var(--ease-axion);
+  transition: transform 180ms var(--ease-standard);
   will-change: transform;
 }
 
-/* 4. Tactile Checkbox & SVG Stroke Settle */
+/* 5. Tactile Checkbox & SVG Stroke Settle */
 @keyframes axCheckboxSettle {
   0% {
     transform: scale(0.92);
@@ -60,7 +215,7 @@ button:active:not(:disabled) {
     transform: scale(1.05);
   }
   100% {
-    transform: scale(1.0);
+    transform: scale(1);
   }
 }
 
@@ -74,67 +229,42 @@ button:active:not(:disabled) {
 }
 
 .ax-checkbox-checked {
-  animation: axCheckboxSettle 140ms var(--ease-axion) forwards;
+  animation: axCheckboxSettle 160ms var(--ease-standard) forwards;
 }
 
 .ax-checkbox-tick {
   stroke-dasharray: 24;
   stroke-dashoffset: 0;
-  animation: axCheckStrokeDraw 140ms var(--ease-axion) forwards;
+  animation: axCheckStrokeDraw 180ms var(--ease-standard) forwards;
 }
 
-/* 5. Origin-Bound Popover (Unified Filter / Calendar / Dropdowns) */
-@keyframes axPopoverOpen {
-  0% {
-    opacity: 0;
-    transform: scale(0.95) translateY(-6px);
-  }
-  100% {
-    opacity: 1;
-    transform: scale(1) translateY(0);
-  }
-}
-
-.ax-popover-origin {
-  transform-origin: top right;
-  background: rgba(13, 19, 31, 0.94);
-  -webkit-backdrop-filter: blur(28px);
-  backdrop-filter: blur(28px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 20px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.7);
-  animation: axPopoverOpen 220ms var(--ease-axion) forwards;
-}
-
-/* 6. Search Input Dynamic Focus */
+/* 6. Search Input Focus */
 .ax-search-shell {
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--surface-well-bg);
+  border: 1px solid var(--border-glass);
   transition:
-    background-color 200ms var(--ease-axion),
-    border-color 200ms var(--ease-axion),
-    box-shadow 200ms var(--ease-axion);
+    background-color 160ms var(--ease-standard),
+    border-color 160ms var(--ease-standard);
 }
 
 .ax-search-shell:focus-within {
-  background: #0a101d;
-  border-color: #10b981;
-  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.14);
+  background: var(--surface-well-focus-bg);
+  border-color: var(--accent-primary);
 }
 
 .ax-search-icon {
-  transition: transform 200ms var(--ease-axion), color 200ms var(--ease-axion);
+  transition: transform 160ms var(--ease-standard), color 160ms var(--ease-standard);
 }
 
 .ax-search-shell:focus-within .ax-search-icon {
   transform: rotate(90deg);
-  color: #10b981;
+  color: var(--accent-primary);
 }
 
 @keyframes axClearScaleIn {
   0% {
     opacity: 0;
-    transform: scale(0.5);
+    transform: scale(0.7);
   }
   100% {
     opacity: 1;
@@ -143,56 +273,50 @@ button:active:not(:disabled) {
 }
 
 .ax-clear-btn {
-  animation: axClearScaleIn 160ms var(--ease-axion) forwards;
+  animation: axClearScaleIn 160ms var(--ease-standard) forwards;
 }
 
-/* 7. Directional Route Motion & View Transitions */
+/* 7. Uniform Tab & View Switching: 180ms opacity fade + 6px vertical slide */
 @keyframes axRouteEnter {
   0% {
     opacity: 0;
-    transform: translate3d(0, 22px, 0);
+    transform: translate3d(0, 6px, 0);
   }
   100% {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: none;
   }
 }
 
-@keyframes axRouteExit {
-  0% {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-  100% {
-    opacity: 0;
-    transform: translate3d(0, -18px, 0);
-  }
-}
-
-.ax-route-enter {
-  animation: axRouteEnter 300ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-}
-
-.ax-route-exit {
-  transform: translate3d(0, -18px, 0);
-  opacity: 0;
-  transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1), opacity 200ms ease;
-  pointer-events: none;
+.ax-route-enter,
+.ax-enter,
+.animate-ios-fade-in,
+.animate-ios-slide-up {
+  animation: axRouteEnter 180ms var(--ease-standard);
 }
 
 /* Autonomous Sliding Dock Glider */
 .dock-active-glider {
   position: absolute;
   border-radius: 14px;
-  background: rgba(16, 185, 129, 0.15);
-  border: 1px solid rgba(16, 185, 129, 0.35);
-  box-shadow: 0 0 16px rgba(16, 185, 129, 0.25);
-  transition: transform 240ms cubic-bezier(0.16, 1, 0.3, 1), height 200ms ease, width 200ms ease;
+  background: var(--accent-soft);
+  border: 1px solid var(--border-tint);
+  transition: transform 200ms var(--ease-standard);
   pointer-events: none;
+  will-change: transform;
 }
 
-/* Right-Docked Task/Log Drawer Slide-In Physics */
-@keyframes axRightDrawerSlideIn {
+/* 8. Standardized Modal & Side Sheet Animations (220ms sheet + 180ms backdrop fade) */
+@keyframes axBackdropFadeIn {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes axModalSlideRight {
   0% {
     opacity: 0;
     transform: translate3d(100%, 0, 0);
@@ -203,11 +327,17 @@ button:active:not(:disabled) {
   }
 }
 
-.ax-right-drawer-enter {
-  animation: axRightDrawerSlideIn 280ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+@keyframes axModalSlideUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 100%, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 }
 
-/* 8. Back Navigation Gesture & Inspector Transitions */
 @keyframes axBackPanelDismiss {
   0% {
     opacity: 1;
@@ -219,38 +349,64 @@ button:active:not(:disabled) {
   }
 }
 
-.ax-panel-dismiss-right {
-  animation: axBackPanelDismiss 240ms var(--ease-axion) forwards;
+.ax-backdrop-fade {
+  animation: axBackdropFadeIn 180ms var(--ease-standard) forwards;
 }
 
-.ax-bg-canvas-scale {
-  transition: transform 260ms var(--ease-axion), opacity 260ms var(--ease-axion);
+.ax-modal-sheet-enter,
+.ax-right-drawer-enter {
+  animation: axModalSlideUp 220ms var(--ease-standard) forwards;
+}
+
+@media (min-width: 640px) {
+  .ax-modal-sheet-enter,
+  .ax-right-drawer-enter {
+    animation: axModalSlideRight 220ms var(--ease-standard) forwards;
+  }
+}
+
+.ax-panel-dismiss-right {
+  animation: axBackPanelDismiss 220ms var(--ease-standard) forwards;
 }
 
 @keyframes axInspectorDrift {
   0% {
     opacity: 0;
-    transform: translateX(10px);
+    transform: translate3d(0, 6px, 0);
   }
   100% {
     opacity: 1;
-    transform: translateX(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 .ax-inspector-drift {
-  animation: axInspectorDrift 200ms var(--ease-axion) forwards;
+  animation: axInspectorDrift 180ms var(--ease-standard) forwards;
 }
 
-/* 9. Revision Inline Deletion Slide-Collapse & Merge Mechanics */
+/* 9. List Item Completion & Archive/Delete Transitions */
+.ax-task-row {
+  transition:
+    opacity 200ms var(--ease-standard),
+    transform 200ms var(--ease-standard),
+    background-color 160ms var(--ease-standard),
+    border-color 160ms var(--ease-standard);
+}
+
+.ax-task-title {
+  transition:
+    opacity 200ms var(--ease-standard),
+    color 200ms var(--ease-standard);
+}
+
 .ax-item-exit {
   transition:
-    transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
-    opacity 200ms ease,
-    max-height 200ms cubic-bezier(0.16, 1, 0.3, 1),
-    margin 200ms cubic-bezier(0.16, 1, 0.3, 1),
-    padding 200ms cubic-bezier(0.16, 1, 0.3, 1);
-  transform: translateX(28px);
+    transform 180ms var(--ease-standard),
+    opacity 180ms var(--ease-standard),
+    max-height 180ms var(--ease-standard),
+    margin 180ms var(--ease-standard),
+    padding 180ms var(--ease-standard);
+  transform: translate3d(16px, 0, 0) scaleY(0.95);
   opacity: 0;
   max-height: 0px !important;
   margin-top: 0px !important;
@@ -264,38 +420,46 @@ button:active:not(:disabled) {
 @keyframes axMergeBarSpring {
   0% {
     opacity: 0;
-    transform: translate(-50%, 100%) scale(0.95);
+    transform: translate3d(-50%, 100%, 0);
   }
   100% {
     opacity: 1;
-    transform: translate(-50%, 0) scale(1);
+    transform: translate3d(-50%, 0, 0);
   }
 }
 
 .ax-merge-bar {
-  animation: axMergeBarSpring 260ms var(--ease-axion) forwards;
+  animation: axMergeBarSpring 220ms var(--ease-standard) forwards;
 }
 
 @keyframes axConsolidateDissolve {
   0% {
+    opacity: 0.7;
     transform: scale(0.98);
-    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.75), 0 0 28px rgba(16, 185, 129, 0.45);
   }
   100% {
-    transform: scale(1.0);
-    box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37);
+    opacity: 1;
+    transform: scale(1);
   }
 }
 
 .ax-merge-flash {
-  animation: axConsolidateDissolve 300ms var(--ease-axion) forwards;
+  animation: axConsolidateDissolve 220ms var(--ease-standard) forwards;
 }
 
-/* 10. Canonical Crisp Vector Iconography */
+/* 10. Canonical Crisp Vector Iconography (Adapts cleanly to Surface Mode) */
 .ax-icon-white {
-  stroke: #ffffff;
+  stroke: currentColor;
+  color: var(--ink-primary);
   stroke-width: 1.75px;
   stroke-linecap: round;
   stroke-linejoin: round;
   fill: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
 }

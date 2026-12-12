@@ -1,7 +1,96 @@
 <!doctype html>
 <html lang="en" class="dark">
   <head>
-    
+    <script>
+      // Per AI Studio constraints: HMR is disabled in this environment.
+      // Polyfill Vite HMR WebSocket connection so @vite/client never throws or logs "WebSocket closed without opened".
+      (function() {
+        if (typeof window !== 'undefined' && window.WebSocket) {
+          const OrigWebSocket = window.WebSocket;
+          function PatchedWebSocket(url, protocols) {
+            const isViteHmr = 
+              (typeof protocols === 'string' && protocols.includes('vite-hmr')) ||
+              (Array.isArray(protocols) && protocols.some(p => typeof p === 'string' && p.includes('vite-hmr'))) ||
+              (typeof url === 'string' && (url.includes('token=') && url.includes('vite')));
+
+            if (isViteHmr) {
+              const listeners = {};
+              const mock = {
+                readyState: 1, // OPEN
+                CONNECTING: 0,
+                OPEN: 1,
+                CLOSING: 2,
+                CLOSED: 3,
+                url: url,
+                protocol: 'vite-hmr',
+                send: function() {},
+                close: function() {
+                  mock.readyState = 3;
+                  if (listeners['close']) {
+                    listeners['close'].forEach(function(cb) {
+                      try { cb({ wasClean: true, code: 1000, reason: 'Normal Closure' }); } catch(e){}
+                    });
+                  }
+                },
+                addEventListener: function(type, listener) {
+                  if (!listeners[type]) listeners[type] = [];
+                  listeners[type].push(listener);
+                  if (type === 'open') {
+                    setTimeout(function() {
+                      try { listener({ type: 'open' }); } catch(e){}
+                    }, 0);
+                  }
+                },
+                removeEventListener: function(type, listener) {
+                  if (listeners[type]) {
+                    listeners[type] = listeners[type].filter(function(cb) { return cb !== listener; });
+                  }
+                },
+                dispatchEvent: function() { return true; }
+              };
+              return mock;
+            }
+            return new OrigWebSocket(url, protocols);
+          }
+          PatchedWebSocket.prototype = OrigWebSocket.prototype;
+          PatchedWebSocket.CONNECTING = 0;
+          PatchedWebSocket.OPEN = 1;
+          PatchedWebSocket.CLOSING = 2;
+          PatchedWebSocket.CLOSED = 3;
+          window.WebSocket = PatchedWebSocket;
+        }
+
+        // Suppress unhandled WebSocket rejections and errors
+        window.addEventListener('unhandledrejection', function(e) {
+          const msg = (e?.reason?.message || String(e?.reason || '')).toLowerCase();
+          if (msg.includes('websocket') || msg.includes('vite') || msg.includes('closed without opened')) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            return false;
+          }
+        });
+        window.addEventListener('error', function(e) {
+          const msg = (e?.message || String(e?.error || '')).toLowerCase();
+          if (msg.includes('websocket') || msg.includes('closed without opened') || msg.includes('vite')) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            return false;
+          }
+        });
+
+        // Suppress console.error logging for harmless dev HMR connection failures
+        const origConsoleError = console.error;
+        console.error = function(...args) {
+          const combined = args.map(function(a) {
+            return typeof a === 'object' ? (a?.message || '') : String(a);
+          }).join(' ').toLowerCase();
+          if (combined.includes('websocket closed without opened') || (combined.includes('[vite]') && combined.includes('websocket'))) {
+            return;
+          }
+          return origConsoleError.apply(console, args);
+        };
+      })();
+    </script>
     <meta name="theme-color" content="#10B981">
     <meta name="description" content="Progressive Web App designed for an Android tablet with Google Calendar and AI sync.">
     <meta property="og:title" content="Axion">
@@ -22,25 +111,6 @@
   </head>
   <body class="text-on-surface font-body h-screen w-screen overflow-hidden flex flex-col select-none">
     <div id="root" class="flex flex-col flex-1 h-full w-full relative overflow-hidden"></div>
-    <script>
-      // Per AI Studio build constraints: HMR is disabled, ignore WebSocket errors
-      window.addEventListener('unhandledrejection', function(e) {
-        const msg = (e?.reason?.message || String(e?.reason || '')).toLowerCase();
-        if (msg.includes('websocket') || msg.includes('vite') || msg.includes('closed without opened')) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          return false;
-        }
-      });
-      window.addEventListener('error', function(e) {
-        const msg = (e?.message || String(e?.error || '')).toLowerCase();
-        if (msg.includes('websocket') || msg.includes('closed without opened') || msg.includes('vite')) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          return false;
-        }
-      });
-    </script>
     <script type="module" src="./src/main.tsx"></script>
   </body>
 </html>

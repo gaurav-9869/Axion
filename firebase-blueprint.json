@@ -14,6 +14,9 @@
         "activeMins": { "type": "number" },
         "distractionMins": { "type": "number" },
         "recoveryMins": { "type": "number" },
+        "retentionScore": { "type": "number" },
+        "revisionStage": { "type": "number" },
+        "nextReviewDate": { "type": "string", "maxLength": 32 },
         "notes": { "type": "string", "maxLength": 1024 },
         "isMissed": { "type": "boolean" },
         "synced": { "type": "boolean" },
@@ -40,12 +43,26 @@
     },
     "UserSettings": {
       "title": "User Settings",
-      "description": "User preferences and goals",
+      "description": "User preferences, goals, and exam-date spaced repetition policy",
       "type": "object",
       "properties": {
         "name": { "type": "string", "maxLength": 128 },
         "className": { "type": "string", "maxLength": 128 },
-        "uiSounds": { "type": "boolean" }
+        "uiSounds": { "type": "boolean" },
+        "targetExamDate": { "type": "string", "maxLength": 32 },
+        "highRetentionMultiplier": { "type": "number" },
+        "lowRetentionResetStage": { "type": "number" },
+        "preExamCompressionDays": { "type": "number" },
+        "preExamMaxInterval": { "type": "number" }
+      }
+    },
+    "SecretConfig": {
+      "title": "User Secret Config",
+      "description": "Owner-restricted secret configuration stored per authenticated user",
+      "type": "object",
+      "properties": {
+        "apiKey": { "type": "string", "maxLength": 256 },
+        "updatedAt": { "type": "number" }
       }
     },
     "ChatMessage": {
@@ -72,11 +89,23 @@
     },
     "/users/{userId}/settings/{settingId}": {
       "schema": "UserSettings",
-      "description": "User settings and preferences"
+      "description": "User settings, custom subjects, and dynamic spaced repetition policy"
+    },
+    "/users/{userId}/secrets/{secretId}": {
+      "schema": { "$ref": "#/entities/SecretConfig" },
+      "description": "Strictly owner-restricted user API configuration (config document only)"
     },
     "/users/{userId}/chats/{chatId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "User chat history messages"
+    },
+    "/users/{userId}/dailyChats/{dateKey}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Daily indexed AI assistant chat threads"
+    },
+    "/users/{userId}/dailyChats/{dateKey}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages inside a daily indexed AI assistant chat thread"
     },
     "/users/{userId}/refinements/{refId}": {
       "schema": "UserSettings",

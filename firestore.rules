@@ -1,8 +1,8 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // Global safety net
+
+    // Global safety net: deny all reads and writes unless explicitly permitted below
     match /{document=**} {
       allow read, write: if false;
     }
@@ -12,39 +12,92 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
 
-    // User-scoped data rules
+    function isBoundedDoc() {
+      return request.resource.data is map && request.resource.data.keys().size() <= 45;
+    }
+
+    function isValidSecretConfig() {
+      let data = request.resource.data;
+      return data is map
+        && data.keys().hasOnly(['apiKey', 'updatedAt'])
+        && (!('apiKey' in data) || (data.apiKey is string && data.apiKey.size() <= 256))
+        && (!('updatedAt' in data) || data.updatedAt is int || data.updatedAt is float);
+    }
+
+    // Strictly owner-isolated user workspace
     match /users/{userId} {
-      allow read, write: if isOwner(userId);
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isBoundedDoc();
+      allow delete: if isOwner(userId);
+
+      // Strictly owner-only secret configuration (no list queries permitted)
+      match /secrets/{secretId} {
+        allow get: if isOwner(userId) && secretId == 'config';
+        allow create, update: if isOwner(userId) && secretId == 'config' && isValidSecretConfig();
+        allow delete: if isOwner(userId) && secretId == 'config';
+      }
 
       match /logs/{logId} {
-        allow read, write: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow create, update: if isOwner(userId) && isValidId(logId) && isBoundedDoc();
+        allow delete: if isOwner(userId) && isValidId(logId);
       }
 
       match /plans/{date} {
-        allow read, write: if isOwner(userId) && isValidId(date);
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(date);
+        allow create, update: if isOwner(userId) && isValidId(date) && isBoundedDoc();
+        allow delete: if isOwner(userId) && isValidId(date);
       }
 
       match /settings/{settingId} {
-        allow read, write: if isOwner(userId) && isValidId(settingId);
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(settingId);
+        allow create, update: if isOwner(userId) && isValidId(settingId) && isBoundedDoc();
+        allow delete: if isOwner(userId) && isValidId(settingId);
       }
 
       match /chats/{chatId} {
-        allow read, write: if isOwner(userId) && isValidId(chatId);
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(chatId);
+        allow create, update: if isOwner(userId) && isValidId(chatId) && isBoundedDoc();
+        allow delete: if isOwner(userId) && isValidId(chatId);
+      }
+
+      match /dailyChats/{dateKey} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(dateKey);
+        allow create, update: if isOwner(userId) && isValidId(dateKey) && isBoundedDoc();
+        allow delete: if isOwner(userId) && isValidId(dateKey);
+
+        match /messages/{messageId} {
+          allow list: if isOwner(userId);
+          allow get: if isOwner(userId) && isValidId(dateKey) && isValidId(messageId);
+          allow create, update: if isOwner(userId) && isValidId(dateKey) && isValidId(messageId) && isBoundedDoc();
+          allow delete: if isOwner(userId) && isValidId(dateKey) && isValidId(messageId);
+        }
       }
 
       match /refinements/{refId} {
-        allow read, write: if isOwner(userId) && isValidId(refId);
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(refId);
+        allow create, update: if isOwner(userId) && isValidId(refId) && isBoundedDoc();
+        allow delete: if isOwner(userId) && isValidId(refId);
       }
 
       match /revisionQueue/{queueId} {
-        allow read, write: if isOwner(userId) && isValidId(queueId);
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(queueId);
+        allow create, update: if isOwner(userId) && isValidId(queueId) && isBoundedDoc();
+        allow delete: if isOwner(userId);
       }
     }
   }

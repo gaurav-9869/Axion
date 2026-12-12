@@ -1,4 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
+import { useModalViewportGuard } from '../hooks/useViewportProfile';
 import {
   PlanItem,
   LogItem,
@@ -18,7 +20,9 @@ import {
   extractEmbeddedCommands,
   executeBatchCommands,
   categorizeAndExtractOperations,
-  getWorkspaceContext
+  selectChatContextFilter,
+  buildWorkspaceOverviewContext,
+  buildFilteredSessionContext
 } from '../services/chatService';
 import {
   getChatShortcuts,
@@ -42,6 +46,7 @@ interface Props {
 interface Message {
   role: 'user' | 'assistant';
   content: string;
+  isError?: boolean;
   actionCard?: {
     title: string;
     items: string[];
@@ -138,10 +143,40 @@ export default function Chatbot({
   }, [messages, isOpen]);
 
   useEffect(() => {
-    const handleToggle = () => setIsOpen(prev => !prev);
+    const handleToggle = () => {
+      setIsOpen(prev => {
+        const next = !prev;
+        if (next) {
+          sound.playModalOpen();
+        } else {
+          sound.playModalClose();
+        }
+        return next;
+      });
+    };
     window.addEventListener('axion-toggle-chatbot', handleToggle);
     return () => window.removeEventListener('axion-toggle-chatbot', handleToggle);
   }, []);
+
+  // Strictly close Assistant drawer on tab switch, screen rotation, viewport resize, or Escape
+  useModalViewportGuard(isOpen, () => setIsOpen(false));
+
+  // Warm-sync full study logs when opening drawer so context stays fresh with 0ms send overhead
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    const todayStr = getLocalDateString(0);
+    Promise.all([getStudyLogs(1000), getDailyPlan(todayStr)])
+      .then(([dbLogs, dbPlan]) => {
+        if (!active) return;
+        if (dbLogs && dbLogs.length > 0) setLoggedSessions(dbLogs);
+        if (dbPlan && dbPlan.length > 0 && selectedDate === todayStr) setMorningPlan(dbPlan);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isOpen, selectedDate, setLoggedSessions, setMorningPlan]);
 
   // Load daily chat history and shortcuts
   useEffect(() => {
@@ -309,76 +344,76 @@ export default function Chatbot({
 
     try {
       const todayStr = getLocalDateString(0);
-      const uid = auth.currentUser?.uid || '';
 
       let freshLogs = loggedSessions;
       let freshPlan = morningPlan;
-      let firestoreWorkspaceContext = '';
 
-      try {
-        const [dbLogs, dbPlan, wsContext] = await Promise.all([
-          getStudyLogs(120),
-          getDailyPlan(todayStr),
-          uid ? getWorkspaceContext(uid, todayStr) : Promise.resolve('')
-        ]);
-        if (dbLogs && dbLogs.length > 0) {
-          freshLogs = dbLogs;
-          setLoggedSessions(dbLogs);
-        }
-        if (dbPlan && dbPlan.length > 0) {
-          freshPlan = dbPlan;
-          if (selectedDate === todayStr) {
-            setMorningPlan(dbPlan);
+      let contextFilter = selectChatContextFilter(userMsg, messages, freshLogs, todayStr);
+
+      // Only query Firestore when data is needed and in-memory App state isn't populated yet
+      if (contextFilter.mode !== 'minimal' && (!freshLogs || freshLogs.length === 0)) {
+        try {
+          const quickFetch = Promise.all([getStudyLogs(1000), getDailyPlan(todayStr)]);
+          const softTimeout = new Promise<null>(resolve => setTimeout(() => resolve(null), 2000));
+          const fetched = await Promise.race([quickFetch, softTimeout]);
+          if (fetched) {
+            const [dbLogs, dbPlan] = fetched;
+            if (dbLogs && dbLogs.length > 0) {
+              freshLogs = dbLogs;
+              setLoggedSessions(dbLogs);
+              // Re-run filter against hydrated logs so custom subjects and chapter names match accurately
+              contextFilter = selectChatContextFilter(userMsg, messages, freshLogs, todayStr);
+            }
+            if (dbPlan && dbPlan.length > 0 && selectedDate === todayStr) {
+              freshPlan = dbPlan;
+              setMorningPlan(dbPlan);
+            }
           }
-        }
-        if (wsContext) {
-          firestoreWorkspaceContext = wsContext;
-        }
-      } catch {}
+        } catch {}
+      }
 
-      const recentContextSummary = freshLogs
-        .slice(0, 20)
-        .map(
-          l =>
-            `- [${l.subject.toUpperCase()}] ${l.topic} (${l.sessionType || 'Study'}, ${
-              l.activeMins || 30
-            }m, R:${l.retentionScore || 8}/10)`
-        )
-        .join('\n');
-
-      const planSummary = freshPlan
-        .map(
-          p =>
-            `- [${p.subject.toUpperCase()}] ${p.topic} (${p.sessionType}, ${p.targetMins}m, ${p.status})`
-        )
-        .join('\n');
-
-      // Multi-Turn Context Buffer (retaining conversation history within the session)
+      // Multi-Turn Context Buffer (retaining recent conversation turns compactly)
       const multiTurnBuffer = updatedMessages
-        .slice(-10)
-        .map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+        .slice(-8)
+        .map(m => {
+          const text = m.content.length > 600 ? `${m.content.slice(0, 600)}...` : m.content;
+          return `${m.role === 'user' ? 'User' : 'Assistant'}: ${text}`;
+        })
         .join('\n');
 
-      const systemPrompt = `You are Axion Assistant, a concise academic study companion.
+      let systemPrompt: string;
+      if (contextFilter.mode === 'minimal') {
+        systemPrompt = `You are Axion Assistant, a fast, helpful academic study companion.
 Active Date: ${todayStr}
-Today's Tasks:
-${planSummary || 'None'}
 
-Recent Study History:
-${recentContextSummary || 'None'}
-
-Firestore Workspace Snapshot:
-${firestoreWorkspaceContext || 'None'}
-
-Conversation History (Multi-Turn Buffer):
+Recent Chat:
 ${multiTurnBuffer}
 
-If the user asks to log a session or plan tasks, include a JSON command block wrapped in :::{"operations":[...]}::: where each operation has:
-{"command":"add_log"|"add_plan"|"schedule_revision","date":"${selectedDate}","subject":"phys"|"chem"|"math"|"bio","chapter":"...","topic":"...","sessionType":"Study"|"Revise"|"Exercise","activeMins":45,"targetMins":45,"mcqCount":20,"retentionScore":8}
+Respond concisely and clearly. Format math cleanly if needed.
+User Message: ${userMsg}`;
+      } else {
+        const workspaceContext =
+          contextFilter.mode === 'overview'
+            ? buildWorkspaceOverviewContext(freshLogs, freshPlan, todayStr)
+            : buildFilteredSessionContext(freshLogs, freshPlan, todayStr, contextFilter);
 
-Format formulas cleanly and use concise markdown bullets or tables.
+        systemPrompt = `You are Axion Assistant, a fast, accurate academic study companion.
+Active Date: ${todayStr}
+
+${workspaceContext}
+
+Recent Chat:
+${multiTurnBuffer}
+
+Rules:
+- Ground all session counts, dates, MCQs, retention, and progress answers strictly in the scoped workspace data above.
+- Study and Revise sessions advance spaced repetition; Exercise sessions track practice & errors only and never schedule revisions.
+- If the user asks to log a session or plan tasks, include a JSON command block wrapped in :::{"operations":[...]}::: where each operation has:
+{"command":"add_log"|"add_plan"|"schedule_revision","date":"${selectedDate}","subject":"phys"|"chem"|"math"|"bio","chapter":"...","topic":"...","sessionType":"Study"|"Revise"|"Exercise","activeMins":45,"targetMins":45,"mcqCount":20,"retentionScore":8}
+- Format formulas cleanly and use concise markdown bullets or tables.
 
 Current User Message: ${userMsg}`;
+      }
 
       const rawAiText = await generateWithGemini(systemPrompt);
       const { cleanedText, commands } = extractEmbeddedCommands(rawAiText);
@@ -403,7 +438,7 @@ Current User Message: ${userMsg}`;
 
         // Refresh logs and plans in state
         const [updatedLogs, updatedPlan] = await Promise.all([
-          getStudyLogs(150),
+          getStudyLogs(1000),
           getDailyPlan(todayStr)
         ]);
         if (updatedLogs) setLoggedSessions(updatedLogs);
@@ -414,12 +449,7 @@ Current User Message: ${userMsg}`;
         cleanedText ||
         (actionItems.length > 0 ? 'Updated your workspace.' : 'Done.');
 
-      await saveDailyChatMessage(selectedDate, {
-        sender: 'assistant',
-        text: assistantReply,
-        operationsExecuted
-      });
-
+      // Update UI immediately without blocking on remote Firestore message persistence
       setMessages(prev => [
         ...prev,
         {
@@ -435,15 +465,22 @@ Current User Message: ${userMsg}`;
         }
       ]);
       sound.playSuccess();
+
+      saveDailyChatMessage(selectedDate, {
+        sender: 'assistant',
+        text: assistantReply,
+        operationsExecuted
+      }).catch(() => {});
     } catch (error: any) {
       sound.playError();
       const errorMsg =
-        error?.message || 'Failed to reach AI service. Please verify your network and API key.';
+        error?.message || 'Unable to reach Gemini. Check your network and API key in Settings.';
       setMessages(prev => [
         ...prev,
         {
           role: 'assistant',
-          content: `Connection error: ${errorMsg}`
+          isError: true,
+          content: errorMsg
         }
       ]);
     } finally {
@@ -453,320 +490,379 @@ Current User Message: ${userMsg}`;
 
   return (
     <>
-      {/* Floating Chat Trigger Capsule */}
+      {/* Floating Chat Trigger Capsule (>=48px tap target) */}
       <button
         onClick={() => {
-          sound.playClick();
-          setIsOpen(!isOpen);
+          if (isOpen) {
+            sound.playModalClose();
+            setIsOpen(false);
+          } else {
+            sound.playModalOpen();
+            setIsOpen(true);
+          }
         }}
-        className="ax-tap w-12 h-12 rounded-full axion-capsule-l3 flex items-center justify-center text-white hover:border-emerald-500/40 shadow-[0_12px_28px_rgba(0,0,0,0.55)] cursor-pointer relative"
+        className="ax-tap w-12 h-12 min-w-[48px] min-h-[48px] rounded-full axion-capsule-l3 flex items-center justify-center ax-text cursor-pointer relative"
         title="Assistant"
+        aria-label="Assistant"
       >
-        <AxIcon name={isOpen ? 'close' : 'chat'} className="w-5 h-5 text-white ax-icon-white" />
-        <span className="absolute top-2.5 right-2.5 w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#10b981]" />
+        <AxIcon name={isOpen ? 'close' : 'chat'} className="w-5 h-5" />
+        <span
+          className="absolute top-2.5 right-2.5 w-2 h-2 rounded-full"
+          style={{ backgroundColor: 'var(--accent-primary)' }}
+        />
       </button>
 
-      {/* Level 4 Chat Drawer (rgba(10, 14, 26, 0.92), blur(28px), 1px solid rgba(255, 255, 255, 0.08), 24px radius) */}
-      {isOpen && (
-        <div
-          className="fixed bottom-[74px] md:bottom-20 right-3.5 md:right-6 w-[calc(100vw-1.75rem)] sm:w-[410px] h-[580px] max-h-[78vh] flex flex-col overflow-hidden z-[90] modal-emerge shadow-[0_24px_60px_-12px_rgba(0,0,0,0.85)]"
-          style={{
-            background: 'rgba(10, 14, 26, 0.94)',
-            backdropFilter: 'blur(28px)',
-            WebkitBackdropFilter: 'blur(28px)',
-            border: '1px solid rgba(255, 255, 255, 0.08)',
-            borderRadius: '24px'
-          }}
-        >
-          {/* 1. STREAMLINED HEADER: Strictly Title "Assistant", Active Green Pulse Indicator, and New Thread Button (#ax-resync) */}
-          <div className="px-4 py-3.5 border-b border-white/[0.08] flex items-center justify-between gap-2 bg-black/20 shrink-0">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 relative">
-                <AxIcon name="chat" className="w-4 h-4 text-white ax-icon-white" />
-                <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-[#0a0e1a] animate-pulse" />
-              </div>
-              <h3 className="text-sm font-bold tracking-tight text-white">Assistant</h3>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              {/* New Thread Button (#ax-resync) */}
-              <button
-                onClick={handleNewThread}
-                className="ax-pressable w-8 h-8 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.06] flex items-center justify-center text-white cursor-pointer"
-                title="New Thread"
-              >
-                <AxIcon name="resync" className="w-4 h-4 text-white ax-icon-white" />
-              </button>
-
-              {/* Close Drawer Button */}
-              <button
-                onClick={() => setIsOpen(false)}
-                className="ax-pressable w-8 h-8 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.06] flex items-center justify-center text-slate-300 hover:text-white cursor-pointer"
-                title="Close"
-              >
-                <AxIcon name="close" className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-
-          {/* 2. MESSAGES STREAM */}
-          <div className="flex-1 p-4 overflow-y-auto flex flex-col gap-3.5">
-            {historyLoading ? (
-              <div className="flex items-center justify-center h-full text-slate-400 text-xs font-mono gap-2">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                <span>Loading...</span>
-              </div>
-            ) : (
-              messages.map((m, i) => (
-                <div
-                  key={i}
-                  className={`flex flex-col gap-1.5 ${
-                    m.role === 'user' ? 'items-end' : 'items-start'
-                  }`}
-                >
-                  <div
-                    className={`max-w-[88%] px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed ${
-                      m.role === 'user'
-                        ? 'bg-emerald-500 text-slate-950 font-semibold rounded-br-sm'
-                        : 'axion-surface-l2 text-slate-100 rounded-bl-sm'
-                    }`}
-                  >
-                    {m.role === 'assistant' ? (
-                      <div className="markdown-body space-y-2 break-words [&_p]:leading-relaxed [&_ul]:list-disc [&_ul]:pl-4 [&_ol]:list-decimal [&_ol]:pl-4 [&_li]:my-0.5 [&_strong]:text-emerald-300 [&_strong]:font-semibold [&_code]:font-mono [&_code]:text-[11px] [&_code]:bg-black/40 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-emerald-300 [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-white/15 [&_th]:bg-white/5 [&_th]:px-2 [&_th]:py-1 [&_th]:text-left [&_td]:border [&_td]:border-white/10 [&_td]:px-2 [&_td]:py-1">
-                        <ReactMarkdown>{formatMathAndMarkdown(m.content)}</ReactMarkdown>
-                      </div>
-                    ) : (
-                      <span className="whitespace-pre-wrap break-words">{m.content}</span>
-                    )}
+      {/* Full-Viewport Locked Level 4 Assistant Side Sheet (100dvh, Zero Drag/Shift, Inner-Only Scroll) */}
+      {isOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="ax-locked-modal-backdrop z-[105] flex justify-end items-end sm:items-stretch">
+            <div
+              className="absolute inset-0"
+              onClick={() => {
+                sound.playModalClose();
+                setIsOpen(false);
+              }}
+            />
+            <div
+              onClick={e => e.stopPropagation()}
+              className="ax-locked-modal-sheet ax-modal-sheet-enter relative z-10 w-full sm:w-[440px] lg:w-[460px] rounded-none sm:rounded-l-[24px] ax-window border-l ax-border-glass"
+            >
+              {/* 1. PINNED HEADER */}
+              <div className="px-4 py-3.5 border-b ax-border-subtle ax-header-glass flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl ax-accent-pill border flex items-center justify-center relative">
+                    <AxIcon name="chat" className="w-4 h-4" />
+                    <span
+                      className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full animate-pulse"
+                      style={{ backgroundColor: 'var(--accent-primary)' }}
+                    />
                   </div>
-
-                  {m.actionCard && (
-                    <div className="max-w-[88%] w-full axion-surface-l2 border-emerald-500/30 p-3 flex flex-col gap-1.5">
-                      <div className="flex items-center gap-1.5 text-emerald-400 font-mono text-[10px] font-bold uppercase tracking-wider">
-                        <AxIcon name="tick" className="w-3.5 h-3.5" />
-                        <span>{m.actionCard.title}</span>
-                      </div>
-                      <ul className="flex flex-col gap-1">
-                        {m.actionCard.items.map((item, idx) => (
-                          <li
-                            key={idx}
-                            className="text-[11px] text-slate-200 font-mono flex items-start gap-1.5"
-                          >
-                            <span className="text-emerald-400">•</span>
-                            <span>{item}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
+                  <h3 className="text-sm font-bold tracking-tight ax-text">Assistant</h3>
                 </div>
-              ))
-            )}
 
-            {loading && (
-              <div className="self-start axion-surface-l2 px-3.5 py-2.5 rounded-2xl rounded-bl-sm flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-bounce" />
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-bounce [animation-delay:120ms]" />
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-bounce [animation-delay:240ms]" />
-              </div>
-            )}
-            <div ref={messagesEndRef} />
-          </div>
-
-          {/* 3. CONFIGURABLE SHORTCUTS TOOLBAR */}
-          <div className="px-3.5 py-2 border-t border-white/[0.06] bg-black/25 flex flex-col gap-2 shrink-0">
-            <div className="flex items-center justify-between gap-1.5">
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 flex-1">
-                {shortcuts.map(sc => (
+                <div className="flex items-center gap-1.5">
+                  {/* New Thread Button (#ax-resync) */}
                   <button
-                    key={sc.id}
-                    type="button"
-                    onClick={() => handleShortcutClick(sc)}
-                    disabled={loading}
-                    className="ax-tap px-2.5 py-1 rounded-full bg-white/[0.05] hover:bg-emerald-500/15 border border-white/[0.08] hover:border-emerald-500/30 text-[11px] font-mono text-slate-200 hover:text-emerald-300 whitespace-nowrap flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-40"
-                    title={sc.promptTemplate}
+                    onClick={handleNewThread}
+                    className="ax-pressable min-w-[44px] min-h-[44px] w-11 h-11 sm:w-9 sm:h-9 sm:min-w-[36px] sm:min-h-[36px] rounded-xl ax-well-chip flex items-center justify-center ax-text cursor-pointer"
+                    title="New Thread"
                   >
-                    <span className="text-emerald-400 font-bold">{sc.symbol || '+'}</span>
-                    <span>{sc.label}</span>
+                    <AxIcon name="resync" className="w-4 h-4" />
                   </button>
-                ))}
-              </div>
 
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={handleOpenAddShortcut}
-                  className="ax-tap w-6 h-6 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] flex items-center justify-center text-slate-300 hover:text-emerald-400 cursor-pointer"
-                  title="Add Shortcut"
-                >
-                  <AxIcon name="plus" className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    sound.playClick();
-                    setIsManagingShortcuts(!isManagingShortcuts);
-                    if (isManagingShortcuts) resetShortcutEditor();
-                  }}
-                  className={`ax-tap w-6 h-6 rounded-lg border flex items-center justify-center cursor-pointer ${
-                    isManagingShortcuts
-                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400'
-                      : 'bg-white/[0.05] border-white/[0.08] text-slate-400 hover:text-white'
-                  }`}
-                  title="Edit Shortcuts"
-                >
-                  <AxIcon name="settings" className="w-3.5 h-3.5 text-white ax-icon-white" />
-                </button>
-              </div>
-            </div>
-
-            {/* Inline Shortcut Manager Drawer */}
-            {isManagingShortcuts && (
-              <div className="axion-surface-l2 p-3 flex flex-col gap-2.5 max-h-56 overflow-y-auto">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-slate-300 font-semibold">
-                    Shortcuts
-                  </span>
+                  {/* Close Drawer Button */}
                   <button
-                    type="button"
                     onClick={() => {
-                      setIsManagingShortcuts(false);
-                      resetShortcutEditor();
+                      sound.playModalClose();
+                      setIsOpen(false);
                     }}
-                    className="text-slate-400 hover:text-white cursor-pointer"
+                    className="ax-pressable min-w-[44px] min-h-[44px] w-11 h-11 sm:w-9 sm:h-9 sm:min-w-[36px] sm:min-h-[36px] rounded-xl ax-well-chip flex items-center justify-center ax-text-secondary hover:ax-text cursor-pointer"
+                    title="Close"
+                    aria-label="Close"
                   >
-                    <AxIcon name="close" className="w-3.5 h-3.5" />
+                    <AxIcon name="close" className="w-4 h-4" />
                   </button>
                 </div>
+              </div>
 
-                <div className="flex flex-col gap-1.5">
-                  {shortcuts.map((sc, idx) => (
+              {/* 2. INNER-ONLY SCROLLABLE MESSAGES STREAM */}
+              <div className="ax-locked-modal-body p-4 flex flex-col gap-3.5">
+                {historyLoading ? (
+                  <div className="flex items-center justify-center h-full ax-text-muted text-xs font-mono gap-2">
+                    <span
+                      className="w-2 h-2 rounded-full animate-ping"
+                      style={{ backgroundColor: 'var(--accent-primary)' }}
+                    />
+                    <span>Loading...</span>
+                  </div>
+                ) : (
+                  messages.map((m, i) => (
                     <div
-                      key={sc.id}
-                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-black/30 border border-white/[0.06]"
+                      key={i}
+                      className={`flex flex-col gap-1.5 ${
+                        m.role === 'user' ? 'items-end' : 'items-start'
+                      }`}
                     >
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="text-xs font-mono text-emerald-400 shrink-0">
+                      <div
+                        className={`max-w-[88%] px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed ${
+                          m.role === 'user'
+                            ? 'ax-accent-btn font-semibold rounded-br-sm border'
+                            : m.isError
+                            ? 'bg-rose-500/15 border border-rose-500/35 ax-status-rose rounded-bl-sm'
+                            : 'axion-surface-l2 ax-text rounded-bl-sm'
+                        }`}
+                      >
+                        {m.role === 'assistant' ? (
+                          m.isError ? (
+                            <div className="flex flex-col gap-1">
+                              <span className="text-[10px] font-mono uppercase tracking-wider ax-status-rose font-bold">
+                                Error
+                              </span>
+                              <span className="whitespace-pre-wrap break-words ax-text">
+                                {m.content}
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="markdown-body space-y-2 break-words [&_p]:leading-relaxed [&_ul]:list-disc [&_ul]:pl-4 [&_ol]:list-decimal [&_ol]:pl-4 [&_li]:my-0.5 [&_strong]:font-semibold [&_strong]:text-[var(--accent-primary)] [&_code]:font-mono [&_code]:text-[11px] [&_code]:bg-[var(--surface-well-bg)] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-[var(--accent-primary)] [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-[var(--border-glass)] [&_th]:bg-[var(--surface-well-bg)] [&_th]:px-2 [&_th]:py-1 [&_th]:text-left [&_td]:border [&_td]:border-[var(--border-glass-subtle)] [&_td]:px-2 [&_td]:py-1">
+                              <ReactMarkdown>{formatMathAndMarkdown(m.content)}</ReactMarkdown>
+                            </div>
+                          )
+                        ) : (
+                          <span className="whitespace-pre-wrap break-words">{m.content}</span>
+                        )}
+                      </div>
+
+                      {m.actionCard && (
+                        <div
+                          className="max-w-[88%] w-full axion-surface-l2 p-3 flex flex-col gap-1.5"
+                          style={{ borderColor: 'var(--border-tint)' }}
+                        >
+                          <div
+                            className="flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider"
+                            style={{ color: 'var(--accent-primary)' }}
+                          >
+                            <AxIcon name="tick" className="w-3.5 h-3.5" />
+                            <span>{m.actionCard.title}</span>
+                          </div>
+                          <ul className="flex flex-col gap-1">
+                            {m.actionCard.items.map((item, idx) => (
+                              <li
+                                key={idx}
+                                className="text-[11px] ax-text-secondary font-mono flex items-start gap-1.5"
+                              >
+                                <span style={{ color: 'var(--accent-primary)' }}>•</span>
+                                <span>{item}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+
+                {loading && (
+                  <div className="self-start axion-surface-l2 px-3.5 py-2.5 rounded-2xl rounded-bl-sm flex items-center gap-1.5">
+                    <span
+                      className="w-1.5 h-1.5 rounded-full animate-bounce"
+                      style={{ backgroundColor: 'var(--accent-primary)' }}
+                    />
+                    <span
+                      className="w-1.5 h-1.5 rounded-full animate-bounce [animation-delay:120ms]"
+                      style={{ backgroundColor: 'var(--accent-primary)' }}
+                    />
+                    <span
+                      className="w-1.5 h-1.5 rounded-full animate-bounce [animation-delay:240ms]"
+                      style={{ backgroundColor: 'var(--accent-primary)' }}
+                    />
+                  </div>
+                )}
+                <div ref={messagesEndRef} />
+              </div>
+
+              {/* 3. CONFIGURABLE SHORTCUTS TOOLBAR */}
+              <div className="px-3.5 py-2 border-t ax-border-subtle ax-header-glass flex flex-col gap-2 shrink-0">
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 flex-1">
+                    {shortcuts.map(sc => (
+                      <button
+                        key={sc.id}
+                        type="button"
+                        onClick={() => handleShortcutClick(sc)}
+                        disabled={loading}
+                        className="ax-tap px-2.5 py-1 rounded-full ax-well-chip hover:border-[var(--accent-primary)] text-[11px] font-mono ax-text-secondary hover:ax-text whitespace-nowrap flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-40"
+                        title={sc.promptTemplate}
+                      >
+                        <span className="font-bold" style={{ color: 'var(--accent-primary)' }}>
                           {sc.symbol || '+'}
                         </span>
-                        <span className="text-xs text-white truncate">{sc.label}</span>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          disabled={idx === 0}
-                          onClick={() => handleReorderShortcut(sc.id, 'left')}
-                          className="p-1 text-slate-400 hover:text-white disabled:opacity-30 cursor-pointer"
-                        >
-                          <AxIcon name="chevron-left" className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={idx === shortcuts.length - 1}
-                          onClick={() => handleReorderShortcut(sc.id, 'right')}
-                          className="p-1 text-slate-400 hover:text-white disabled:opacity-30 cursor-pointer"
-                        >
-                          <AxIcon name="chevron-right" className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleStartEditShortcut(sc)}
-                          className="p-1 text-slate-400 hover:text-emerald-400 cursor-pointer"
-                        >
-                          <AxIcon name="edit" className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteShortcut(sc.id)}
-                          className="p-1 text-slate-400 hover:text-rose-400 cursor-pointer"
-                        >
-                          <AxIcon name="delete" className="w-3 h-3" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                        <span>{sc.label}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleOpenAddShortcut}
+                      className="ax-tap w-7 h-7 rounded-lg ax-well-chip flex items-center justify-center ax-text-secondary hover:ax-text cursor-pointer"
+                      title="Add Shortcut"
+                    >
+                      <AxIcon name="plus" className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sound.playClick();
+                        setIsManagingShortcuts(!isManagingShortcuts);
+                        if (isManagingShortcuts) resetShortcutEditor();
+                      }}
+                      className={`ax-tap w-7 h-7 rounded-lg border flex items-center justify-center cursor-pointer ${
+                        isManagingShortcuts
+                          ? 'ax-accent-pill'
+                          : 'ax-well-chip ax-text-muted hover:ax-text'
+                      }`}
+                      title="Edit Shortcuts"
+                    >
+                      <AxIcon name="settings" className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
 
-                {editingShortcutId && (
-                  <form
-                    onSubmit={handleSaveShortcutForm}
-                    className="flex flex-col gap-2 pt-2 border-t border-white/[0.08]"
-                  >
-                    <div className="flex gap-1.5">
-                      <input
-                        type="text"
-                        value={shortcutSymbolInput}
-                        onChange={e => setShortcutSymbolInput(e.target.value)}
-                        maxLength={3}
-                        placeholder="+"
-                        className="w-10 ios-glass-input px-2 py-1.5 text-xs text-center font-mono text-white"
-                      />
-                      <input
-                        type="text"
-                        required
-                        value={shortcutLabelInput}
-                        onChange={e => setShortcutLabelInput(e.target.value)}
-                        placeholder="Label (e.g. Focus Advice)"
-                        className="flex-1 ios-glass-input px-2.5 py-1.5 text-xs text-white"
-                      />
-                    </div>
-                    <textarea
-                      rows={2}
-                      required
-                      value={shortcutPromptInput}
-                      onChange={e => setShortcutPromptInput(e.target.value)}
-                      placeholder="Prompt..."
-                      className="ios-glass-input px-2.5 py-1.5 text-xs text-white resize-none"
-                    />
-                    <div className="flex justify-end gap-1.5">
+                {/* Inline Shortcut Manager Drawer */}
+                {isManagingShortcuts && (
+                  <div className="axion-surface-l2 p-3 flex flex-col gap-2.5 max-h-56 overflow-y-auto">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-mono uppercase tracking-wider ax-text-secondary font-semibold">
+                        Shortcuts
+                      </span>
                       <button
                         type="button"
-                        onClick={resetShortcutEditor}
-                        className="px-2.5 py-1 rounded-lg bg-white/[0.06] text-[11px] text-slate-300 cursor-pointer"
+                        onClick={() => {
+                          setIsManagingShortcuts(false);
+                          resetShortcutEditor();
+                        }}
+                        className="ax-text-muted hover:ax-text cursor-pointer"
                       >
-                        Cancel
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={shortcutSaving}
-                        className="px-3 py-1 rounded-lg bg-emerald-500 text-slate-950 font-bold text-[11px] cursor-pointer"
-                      >
-                        Save
+                        <AxIcon name="close" className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                  </form>
+
+                    <div className="flex flex-col gap-1.5">
+                      {shortcuts.map((sc, idx) => (
+                        <div
+                          key={sc.id}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl glass-inner-well"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="text-xs font-mono shrink-0"
+                              style={{ color: 'var(--accent-primary)' }}
+                            >
+                              {sc.symbol || '+'}
+                            </span>
+                            <span className="text-xs ax-text truncate">{sc.label}</span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => handleReorderShortcut(sc.id, 'left')}
+                              className="p-1 ax-text-muted hover:ax-text disabled:opacity-30 cursor-pointer"
+                            >
+                              <AxIcon name="chevron-left" className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === shortcuts.length - 1}
+                              onClick={() => handleReorderShortcut(sc.id, 'right')}
+                              className="p-1 ax-text-muted hover:ax-text disabled:opacity-30 cursor-pointer"
+                            >
+                              <AxIcon name="chevron-right" className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditShortcut(sc)}
+                              className="p-1 ax-text-muted hover:ax-status-emerald cursor-pointer"
+                            >
+                              <AxIcon name="edit" className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteShortcut(sc.id)}
+                              className="p-1 ax-text-muted hover:ax-status-rose cursor-pointer"
+                            >
+                              <AxIcon name="delete" className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {editingShortcutId && (
+                      <form
+                        onSubmit={handleSaveShortcutForm}
+                        className="flex flex-col gap-2 pt-2 border-t ax-border-subtle"
+                      >
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            value={shortcutSymbolInput}
+                            onChange={e => setShortcutSymbolInput(e.target.value)}
+                            maxLength={3}
+                            placeholder="+"
+                            className="w-10 ios-glass-input px-2 py-1.5 text-xs text-center font-mono ax-text"
+                          />
+                          <input
+                            type="text"
+                            required
+                            value={shortcutLabelInput}
+                            onChange={e => setShortcutLabelInput(e.target.value)}
+                            placeholder="Label (e.g. Focus Advice)"
+                            className="flex-1 ios-glass-input px-2.5 py-1.5 text-xs ax-text"
+                          />
+                        </div>
+                        <textarea
+                          rows={2}
+                          required
+                          value={shortcutPromptInput}
+                          onChange={e => setShortcutPromptInput(e.target.value)}
+                          placeholder="Prompt..."
+                          className="ios-glass-input px-2.5 py-1.5 text-xs ax-text resize-none"
+                        />
+                        <div className="flex justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={resetShortcutEditor}
+                            className="px-2.5 py-1 rounded-lg ax-well-chip text-[11px] ax-text-secondary cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={shortcutSaving}
+                            className="px-3 py-1 rounded-lg ax-accent-btn font-bold text-[11px] cursor-pointer"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
-          </div>
 
-          {/* 4. INPUT COMPOSER */}
-          <div className="p-3 bg-black/35 border-t border-white/[0.08] flex items-center gap-2 shrink-0">
-            <textarea
-              ref={inputRef}
-              rows={1}
-              value={input}
-              onChange={e => setInput(e.target.value)}
-              onKeyDown={e => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSend();
-                }
-              }}
-              placeholder="Ask Assistant..."
-              className="flex-1 ios-glass-input rounded-full px-4 py-2.5 text-xs text-white placeholder-slate-500 resize-none max-h-24"
-            />
-            <button
-              onClick={() => handleSend()}
-              disabled={loading || !input.trim()}
-              className="ax-pressable w-9 h-9 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 shadow-[0_0_16px_rgba(16,185,129,0.35)]"
-              title="Send"
-            >
-              <AxIcon name="send" className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
+              {/* 4. PINNED INPUT COMPOSER */}
+              <div className="p-3 ax-header-glass border-t ax-border-subtle flex items-center gap-2 shrink-0">
+                <textarea
+                  ref={inputRef}
+                  rows={1}
+                  value={input}
+                  onChange={e => setInput(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      handleSend();
+                    }
+                  }}
+                  placeholder="Ask Assistant..."
+                  className="flex-1 ios-glass-input rounded-full px-4 py-2.5 min-h-[44px] text-xs ax-text resize-none max-h-24"
+                />
+                <button
+                  onClick={() => handleSend()}
+                  disabled={loading || !input.trim()}
+                  className="ax-pressable ax-accent-btn w-11 h-11 min-w-[44px] min-h-[44px] rounded-full font-bold text-xs flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 border"
+                  title="Send"
+                  aria-label="Send"
+                >
+                  <AxIcon name="send" className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </>
   );
 }

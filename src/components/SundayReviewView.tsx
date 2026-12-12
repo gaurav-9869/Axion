@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { LogItem } from '../types';
 import { useSubjects } from '../context/SubjectContext';
-import { saveStudyLog, saveWeeklyReflection } from '../services/dbService';
+import { saveStudyLog, saveWeeklyReflection, getWeeklyReflections } from '../services/dbService';
 import { audioManager } from '../lib/audio';
 import { AxIcon } from './AxionIcons';
 import { nanoid } from 'nanoid';
@@ -35,12 +35,29 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
     } catch {}
     return DEFAULT_GOAL_DIRECTIVES;
   });
+  const [exitingGoalIds, setExitingGoalIds] = useState<Record<string, boolean>>({});
   const [newGoalTitle, setNewGoalTitle] = useState('');
   const [newGoalSubject, setNewGoalSubject] = useState(() => subjects[0]?.id || 'bio');
 
   const [whatWentWell, setWhatWentWell] = useState('');
   const [conceptualGaps, setConceptualGaps] = useState('');
   const [isSavingReview, setIsSavingReview] = useState(false);
+
+  useEffect(() => {
+    let isMounted = true;
+    getWeeklyReflections()
+      .then(reflections => {
+        if (isMounted && reflections && reflections.length > 0) {
+          const latest = reflections[0];
+          if (latest.whatWentWell) setWhatWentWell(latest.whatWentWell);
+          if (latest.conceptualGaps) setConceptualGaps(latest.conceptualGaps);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      isMounted = false;
+    };
+  }, []);
 
   useEffect(() => {
     const logMap = new Map<string, LogItem>();
@@ -72,17 +89,40 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
     };
     saveGoalsToLocal([...goalItems, item]);
     setNewGoalTitle('');
-    audioManager.playSuccess();
+    audioManager.playTap();
   };
 
   const handleToggleGoalItem = (id: string) => {
+    const target = goalItems.find(g => g.id === id);
+    const becomingDone = target ? !target.done : false;
     const updated = goalItems.map(g => (g.id === id ? { ...g, done: !g.done } : g));
     saveGoalsToLocal(updated);
-    audioManager.playSuccess();
+    const allCompleted = updated.length > 0 && updated.every(g => g.done);
+    if (becomingDone && allCompleted) {
+      audioManager.playMilestone();
+    } else {
+      audioManager.playToggle();
+    }
   };
 
   const handleDeleteGoalItem = (id: string) => {
-    saveGoalsToLocal(goalItems.filter(g => g.id !== id));
+    if (exitingGoalIds[id]) return;
+    audioManager.playTap();
+    setExitingGoalIds(prev => ({ ...prev, [id]: true }));
+    setTimeout(() => {
+      setGoalItems(prev => {
+        const next = prev.filter(g => g.id !== id);
+        try {
+          localStorage.setItem('axion_goal_directives', JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+      setExitingGoalIds(prev => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }, 180);
   };
 
   const refinements = useMemo(() => {
@@ -102,6 +142,7 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
       setLoggedSessions(prev => prev.map(p => (p.id === logId ? updatedLog : p)));
     }
 
+    audioManager.playToggle();
     try {
       await saveStudyLog(updatedLog);
     } catch {}
@@ -122,7 +163,7 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
 
       setWhatWentWell('');
       setConceptualGaps('');
-      audioManager.playSuccess();
+      audioManager.playLogSave();
     } catch {
       audioManager.playError();
     } finally {
@@ -133,15 +174,15 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
   const completedGoalsCount = goalItems.filter(g => g.done).length;
 
   return (
-    <div className="flex flex-col gap-6 w-full text-slate-100 animate-ios-fade-in">
-      {/* Checklist Card (1-word heading) */}
+    <div className="flex flex-col gap-6 w-full ax-text">
+      {/* Checklist Card */}
       <div className="axion-surface-l2 p-5 sm:p-6 flex flex-col gap-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b ax-border-subtle pb-3.5">
           <div className="flex items-center gap-2.5">
-            <AxIcon name="goals" className="ax-icon text-emerald-400" />
-            <h3 className="text-sm font-bold text-white tracking-tight">Checklist</h3>
+            <AxIcon name="goals" className="ax-icon ax-status-emerald" />
+            <h3 className="text-sm font-bold ax-text tracking-tight">Checklist</h3>
           </div>
-          <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-xs font-mono font-bold text-emerald-400 tabular-nums">
+          <span className="ax-accent-pill border px-2.5 py-1 rounded-lg text-xs font-mono font-bold tabular-nums">
             {completedGoalsCount} / {goalItems.length}
           </span>
         </div>
@@ -149,25 +190,28 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
         <div className="flex flex-col gap-2">
           {goalItems.map(item => {
             const conf = getSubjectConfig(item.subject);
+            const isExiting = Boolean(exitingGoalIds[item.id]);
             return (
               <div
                 key={item.id}
                 onClick={() => handleToggleGoalItem(item.id)}
-                className={`glass-inner-well px-4 py-3 rounded-2xl flex items-center justify-between gap-3 cursor-pointer border ${
+                className={`ax-task-row glass-inner-well px-4 py-3 rounded-2xl flex items-center justify-between gap-3 cursor-pointer ${
+                  isExiting ? 'ax-item-exit' : ''
+                } ${
                   item.done
-                    ? 'border-white/[0.04] opacity-60'
-                    : 'border-white/[0.08] hover:border-white/[0.16]'
+                    ? 'opacity-55'
+                    : 'hover:border-[var(--border-glass-hover)]'
                 }`}
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <div
-                    className={`w-5 h-5 rounded-md flex items-center justify-center border shrink-0 ${
+                    className={`ax-pressable w-5 h-5 rounded-md flex items-center justify-center border shrink-0 ${
                       item.done
-                        ? 'bg-emerald-500 border-emerald-400 text-slate-950'
-                        : 'border-white/25 bg-black/40'
+                        ? 'ax-checkbox-checked ax-accent-btn'
+                        : 'ax-border-glass ax-well-chip'
                     }`}
                   >
-                    {item.done && <AxIcon name="tick" className="w-3.5 h-3.5 text-slate-950" />}
+                    {item.done && <AxIcon name="tick" className="w-3.5 h-3.5 ax-checkbox-tick" />}
                   </div>
                   <span
                     className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded border shrink-0"
@@ -180,8 +224,8 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
                     {conf.name}
                   </span>
                   <span
-                    className={`text-xs sm:text-sm font-medium truncate ${
-                      item.done ? 'line-through text-slate-400' : 'text-white'
+                    className={`ax-task-title text-xs sm:text-sm font-medium truncate ${
+                      item.done ? 'line-through ax-text-muted' : 'ax-text'
                     }`}
                   >
                     {item.title}
@@ -194,7 +238,7 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
                     e.stopPropagation();
                     handleDeleteGoalItem(item.id);
                   }}
-                  className="text-slate-400 hover:text-rose-400 p-1 cursor-pointer shrink-0"
+                  className="ax-text-muted hover:ax-status-rose p-1 cursor-pointer shrink-0"
                   title="Delete"
                 >
                   <AxIcon name="delete" className="ax-icon" />
@@ -208,10 +252,10 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
           <select
             value={newGoalSubject}
             onChange={e => setNewGoalSubject(e.target.value)}
-            className="ios-glass-input px-3 py-2.5 text-xs text-white font-medium sm:w-40"
+            className="ios-glass-input px-3 py-2.5 text-xs ax-text font-medium sm:w-40"
           >
             {subjects.map(s => (
-              <option key={s.id} value={s.id} className="bg-slate-950">
+              <option key={s.id} value={s.id}>
                 {s.name}
               </option>
             ))}
@@ -221,13 +265,13 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
             value={newGoalTitle}
             onChange={e => setNewGoalTitle(e.target.value)}
             placeholder="Add target..."
-            className="flex-1 ios-glass-input px-3.5 py-2.5 text-xs text-white"
+            className="flex-1 ios-glass-input px-3.5 py-2.5 text-xs ax-text"
           />
           <button
             type="submit"
-            className="ax-tap px-4 py-2.5 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+            className="ax-tap ax-accent-btn border px-4 py-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
           >
-            <AxIcon name="plus" className="ax-icon text-slate-950" />
+            <AxIcon name="plus" className="ax-icon" />
             <span>Add</span>
           </button>
         </form>
@@ -236,57 +280,57 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
       {/* 2-Column Split: Reflection + Refinements */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
         <div className="axion-surface-l2 p-5 sm:p-6 flex flex-col gap-5">
-          <div className="border-b border-white/[0.06] pb-3 flex items-center gap-2.5">
-            <AxIcon name="review" className="ax-icon text-emerald-400" />
-            <h3 className="text-sm font-bold tracking-tight text-white">Reflection</h3>
+          <div className="border-b ax-border-subtle pb-3 flex items-center gap-2.5">
+            <AxIcon name="review" className="ax-icon ax-status-emerald" />
+            <h3 className="text-sm font-bold tracking-tight ax-text">Reflection</h3>
           </div>
 
           <div className="flex flex-col gap-4">
             <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-semibold text-slate-300">Wins</label>
+              <label className="text-xs font-semibold ax-text-secondary">Wins</label>
               <textarea
                 value={whatWentWell}
                 onChange={e => setWhatWentWell(e.target.value)}
                 placeholder="What went well this week?"
-                className="ios-glass-input p-3.5 text-xs text-white placeholder:text-slate-500 min-h-[115px] resize-y"
+                className="ios-glass-input p-3.5 text-xs ax-text min-h-[115px] resize-y"
               />
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-semibold text-slate-300">Gaps</label>
+              <label className="text-xs font-semibold ax-text-secondary">Gaps</label>
               <textarea
                 value={conceptualGaps}
                 onChange={e => setConceptualGaps(e.target.value)}
                 placeholder="What needs attention next week?"
-                className="ios-glass-input p-3.5 text-xs text-white placeholder:text-slate-500 min-h-[115px] resize-y"
+                className="ios-glass-input p-3.5 text-xs ax-text min-h-[115px] resize-y"
               />
             </div>
 
             <button
               onClick={handleSaveWeeklyReview}
               disabled={isSavingReview || (!whatWentWell.trim() && !conceptualGaps.trim())}
-              className="ax-tap w-full mt-1 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl py-3 text-xs disabled:opacity-40 cursor-pointer flex items-center justify-center gap-2 shadow-lg"
+              className="ax-tap ax-accent-btn border w-full mt-1 font-bold rounded-xl py-3 text-xs disabled:opacity-40 cursor-pointer flex items-center justify-center gap-2"
             >
-              <AxIcon name="tick" className="ax-icon text-slate-950" />
+              <AxIcon name="tick" className="ax-icon" />
               <span>Save</span>
             </button>
           </div>
         </div>
 
         <div className="axion-surface-l2 p-5 sm:p-6 flex flex-col gap-5">
-          <div className="border-b border-white/[0.06] pb-3 flex items-center justify-between">
+          <div className="border-b ax-border-subtle pb-3 flex items-center justify-between">
             <div className="flex items-center gap-2.5">
-              <AxIcon name="active" className="ax-icon text-amber-400" />
-              <h3 className="text-sm font-bold text-white tracking-tight">Refinements</h3>
+              <AxIcon name="active" className="ax-icon ax-status-amber" />
+              <h3 className="text-sm font-bold ax-text tracking-tight">Refinements</h3>
             </div>
-            <span className="text-xs font-mono text-slate-400 tabular-nums">
+            <span className="text-xs font-mono ax-text-muted tabular-nums">
               {refinements.length}
             </span>
           </div>
 
           <div className="flex flex-col gap-2.5">
             {refinements.length === 0 ? (
-              <div className="p-8 text-center text-slate-500 border border-dashed border-white/10 rounded-2xl text-xs">
+              <div className="p-8 text-center ax-text-muted border border-dashed ax-border-glass rounded-2xl text-xs">
                 No refinements logged.
               </div>
             ) : (
@@ -295,7 +339,7 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
                 return (
                   <div
                     key={log.id}
-                    className="flex items-center justify-between p-3.5 glass-inner-well rounded-2xl hover:border-white/15"
+                    className="flex items-center justify-between p-3.5 glass-inner-well rounded-2xl hover:border-[var(--border-glass-hover)]"
                   >
                     <div className="flex flex-col gap-1 min-w-0 pr-3">
                       <div className="flex items-center gap-2">
@@ -309,11 +353,11 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
                         >
                           {conf.name}
                         </span>
-                        <span className="text-[10px] text-slate-400 font-medium truncate">
+                        <span className="text-[10px] ax-text-muted font-medium truncate">
                           {log.topic}
                         </span>
                       </div>
-                      <p className="text-xs font-semibold text-white break-words">
+                      <p className="text-xs font-semibold ax-text break-words">
                         "{log.systemRefinement}"
                       </p>
                     </div>
@@ -322,17 +366,17 @@ export default function SundayReviewView({ loggedSessions, setLoggedSessions }: 
                         onClick={() => handleToggleWorks(log.id, log.systemRefinementWorks)}
                         className={`w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer border ${
                           log.systemRefinementWorks === true
-                            ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/35'
+                            ? 'bg-emerald-500/20 ax-status-emerald border-emerald-500/35'
                             : log.systemRefinementWorks === false
-                            ? 'bg-rose-500/20 text-rose-400 border-rose-500/35'
-                            : 'bg-black/40 text-slate-400 border-white/10 hover:border-white/20 hover:text-white'
+                            ? 'bg-rose-500/20 ax-status-rose border-rose-500/35'
+                            : 'ax-well-chip ax-text-muted hover:ax-text'
                         }`}
                         title="Toggle status"
                       >
                         {log.systemRefinementWorks === true ? (
-                          <AxIcon name="tick" className="ax-icon text-emerald-400" />
+                          <AxIcon name="tick" className="ax-icon ax-status-emerald" />
                         ) : log.systemRefinementWorks === false ? (
-                          <AxIcon name="close" className="ax-icon text-rose-400" />
+                          <AxIcon name="close" className="ax-icon ax-status-rose" />
                         ) : (
                           <span className="text-[10px] font-mono">?</span>
                         )}

@@ -36,7 +36,6 @@ jobs:
         run: npm run build
         env:
           VITE_GOOGLE_CLIENT_ID: "183072882456-66r0omapo2603he1jgulpcvvvfue099h.apps.googleusercontent.com"
-          VITE_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.VITE_GEMINI_API_KEY || vars.GEMINI_API_KEY || vars.VITE_GEMINI_API_KEY }}
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

@@ -1,4 +1,12 @@
 import { LogItem, getLocalDateString } from '../../types';
+import {
+  IntervalSettings,
+  addDaysToDateStr,
+  computeDynamicNextReview,
+  loadLocalRevisionPolicy,
+  normalizeChapterKey,
+  normalizeChapterText
+} from './policy';
 
 export type RetentionBand = 'Very Weak' | 'Weak' | 'Moderate' | 'Strong' | 'Mastered';
 
@@ -37,22 +45,22 @@ export interface SpacedRepetitionConfig {
 
 export const SPACED_REPETITION_CONFIG: SpacedRepetitionConfig = {
   initialStudyIntervalDays: 1,
-  initialStudyStrongIntervalDays: 2,
+  initialStudyStrongIntervalDays: 3,
   minIntervalDays: 1,
-  maxIntervalDays: 60,
+  maxIntervalDays: 365,
   failedRetrievalIntervalDays: 1,
   weakRetrievalIntervalDays: 1,
   retentionThresholds: {
-    failedMax: 3,
-    weakMax: 5,
-    moderateMax: 7,
-    strongMin: 8,
-    masteredMin: 10,
+    failedMax: 3.5,
+    weakMax: 5.9,
+    moderateMax: 7.4,
+    strongMin: 7.5,
+    masteredMin: 9.0,
   },
   progressionMultipliers: {
-    strong: 2.3,
-    moderate: 1.5,
-    weak: 1.0,
+    strong: 1.35,
+    moderate: 1.0,
+    weak: 0.5,
     failed: 0.0,
   },
   accuracyThresholds: {
@@ -89,6 +97,10 @@ export interface TopicEvidenceSummary {
   accuracyRate?: number;
   retentionBand: RetentionBand;
   retrievalStreak: number;
+  currentStageIndex: number;
+  totalStages: number;
+  isCompressed?: boolean;
+  daysUntilExam?: number;
   failedRetrievalCount: number;
   lastCalculatedIntervalDays?: number;
   slippedToTomorrow?: boolean;
@@ -102,6 +114,9 @@ export interface RevisionRecommendation {
   chapter?: string;
   recommendedIntervalDays: number;
   targetReviewDate: string;
+  stageIndex: number;
+  totalStages: number;
+  isCompressed?: boolean;
   retentionBand: RetentionBand;
   confidenceScore: number;
   urgency: 'overdue' | 'due_today' | 'upcoming' | 'stable';
@@ -117,11 +132,21 @@ export interface RevisionRecommendation {
   };
 }
 
-export function generateTopicKey(subject: string, topic: string, chapter?: string): string {
-  const sub = (subject || '').trim().toLowerCase();
-  const top = (topic || '').trim().toLowerCase();
-  const chap = (chapter || '').trim().toLowerCase();
-  return `${sub}::${top}${chap ? `::${chap}` : ''}`;
+/**
+ * Strictly normalized, case-insensitive, whitespace-collapsed topic/chapter key.
+ * - Eliminates duplicate entries caused by trailing spaces, casing differences, or
+ *   when chapter === topic vs chapter omitted.
+ * - Returns empty string if both topic and chapter are blank so nameless entries are never created.
+ */
+export function generateTopicKey(subject: string, topic?: string, chapter?: string): string {
+  const sub = normalizeChapterKey(subject);
+  const top = normalizeChapterKey(topic);
+  const chap = normalizeChapterKey(chapter);
+
+  if (!top && !chap) return '';
+  const primary = top || chap;
+  const secondary = chap && chap !== primary ? chap : '';
+  return `${sub}::${primary}${secondary ? `::${secondary}` : ''}`;
 }
 
 export function calculateRetentionBand(
@@ -129,19 +154,23 @@ export function calculateRetentionBand(
   latestRetention?: number,
   accuracyRate?: number,
   retrievalStreak = 0,
-  totalSessions = 1
+  totalSessions = 1,
+  policy: IntervalSettings = loadLocalRevisionPolicy()
 ): RetentionBand {
   const latest = latestRetention !== undefined && latestRetention > 0 ? latestRetention : avgRetention;
 
-  if (latest > 0 && latest <= 3.5) return 'Very Weak';
-  if (latest >= 8 && retrievalStreak >= 3) return 'Mastered';
-  if (latest >= 8 || (avgRetention >= 7.5 && retrievalStreak >= 1)) return 'Strong';
-  if (latest >= 6 || avgRetention >= 5.5) return 'Moderate';
-  if (latest >= 4 || avgRetention >= 3.5) return 'Weak';
+  if (latest > 0 && latest <= policy.fragileRetentionThreshold) return 'Very Weak';
+  if (latest >= policy.masteryRetentionThreshold && retrievalStreak >= 3) return 'Mastered';
+  if (latest >= policy.advanceRetentionThreshold || (avgRetention >= policy.advanceRetentionThreshold && retrievalStreak >= 1)) return 'Strong';
+  if (latest >= policy.holdRetentionThreshold || avgRetention >= Math.max(4.5, policy.holdRetentionThreshold - 0.5)) return 'Moderate';
+  if (latest > policy.fragileRetentionThreshold || avgRetention > policy.fragileRetentionThreshold) return 'Weak';
   return 'Very Weak';
 }
 
-export function buildTopicHistories(logs: LogItem[]): Map<string, TopicEvidenceSummary> {
+export function buildTopicHistories(
+  logs: LogItem[],
+  policy: IntervalSettings = loadLocalRevisionPolicy()
+): Map<string, TopicEvidenceSummary> {
   const map = new Map<string, TopicEvidenceSummary>();
 
   const seenIds = new Set<string>();
@@ -149,7 +178,13 @@ export function buildTopicHistories(logs: LogItem[]): Map<string, TopicEvidenceS
   const uniqueLogs: LogItem[] = [];
 
   for (const log of logs) {
-    if (!log || !log.topic) continue;
+    if (!log) continue;
+    // Exercise sessions do not schedule or advance subsequent revisions
+    if (log.sessionType === 'Exercise') continue;
+    const cleanTopic = normalizeChapterText(log.topic);
+    const cleanChapter = normalizeChapterText(log.chapter);
+    // Reject completely nameless records so they never spawn duplicate ghost entries
+    if (!cleanTopic && !cleanChapter) continue;
 
     if (log.planId) {
       if (seenPlanIds.has(log.planId)) {
@@ -157,7 +192,8 @@ export function buildTopicHistories(logs: LogItem[]): Map<string, TopicEvidenceS
         const existing = uniqueLogs[existingIdx];
         const existingTime = (existing.activeMins || 0) + (existing.practiceMins || 0) + (existing.checkingMins || 0);
         const logTime = (log.activeMins || 0) + (log.practiceMins || 0) + (log.checkingMins || 0);
-        const shouldReplace = (existing.isMissed && !log.isMissed) ||
+        const shouldReplace =
+          (existing.isMissed && !log.isMissed) ||
           (!existing.isMissed && !log.isMissed && logTime >= existingTime) ||
           (existing.isMissed && log.isMissed && (log.timestamp || 0) >= (existing.timestamp || 0));
 
@@ -184,8 +220,32 @@ export function buildTopicHistories(logs: LogItem[]): Map<string, TopicEvidenceS
 
   const validLogs = uniqueLogs.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
 
+  // Secondary chapter-level index so a revision logged with only chapter name attaches
+  // cleanly to an existing parent chapter/topic instead of creating a duplicate card.
+  const subjectChapterToKey = new Map<string, string>();
+
   for (const log of validLogs) {
-    const key = generateTopicKey(log.subject, log.topic, log.chapter);
+    const cleanSubject = normalizeChapterText(log.subject) || 'bio';
+    const cleanTopic = normalizeChapterText(log.topic) || normalizeChapterText(log.chapter);
+    const cleanChapter = normalizeChapterText(log.chapter) || undefined;
+
+    let key = generateTopicKey(cleanSubject, cleanTopic, cleanChapter);
+    if (!key) continue;
+
+    const subKey = normalizeChapterKey(cleanSubject);
+    const chapKey = normalizeChapterKey(cleanChapter);
+    const topKey = normalizeChapterKey(cleanTopic);
+
+    if (!map.has(key)) {
+      // Check if an existing parent chapter matches case-insensitively when chapter === topic
+      if (!cleanChapter || chapKey === topKey) {
+        const existingByChap = subjectChapterToKey.get(`${subKey}::${topKey}`);
+        if (existingByChap && map.has(existingByChap)) {
+          key = existingByChap;
+        }
+      }
+    }
+
     let summary = map.get(key);
 
     const questionsInLog = (log.mcqCount || 0) + (log.vsaCount || 0) + (log.saCount || 0) + (log.laCount || 0);
@@ -196,9 +256,9 @@ export function buildTopicHistories(logs: LogItem[]): Map<string, TopicEvidenceS
     if (!summary) {
       summary = {
         topicKey: key,
-        subject: log.subject,
-        topicName: log.topic,
-        subTopicName: log.chapter,
+        subject: cleanSubject,
+        topicName: cleanTopic,
+        subTopicName: cleanChapter && normalizeChapterKey(cleanChapter) !== topKey ? cleanChapter : cleanChapter,
         totalSessions: 0,
         studyCount: 0,
         reviseCount: 0,
@@ -214,10 +274,25 @@ export function buildTopicHistories(logs: LogItem[]): Map<string, TopicEvidenceS
         totalErrors: 0,
         retentionBand: 'Moderate',
         retrievalStreak: 0,
+        currentStageIndex: 0,
+        totalStages: policy.stages.length,
         failedRetrievalCount: 0,
         history: []
       };
       map.set(key, summary);
+
+      if (chapKey) {
+        const idxKey = `${subKey}::${chapKey}`;
+        if (!subjectChapterToKey.has(idxKey)) {
+          subjectChapterToKey.set(idxKey, key);
+        }
+      }
+      if (topKey) {
+        const idxKey = `${subKey}::${topKey}`;
+        if (!subjectChapterToKey.has(idxKey)) {
+          subjectChapterToKey.set(idxKey, key);
+        }
+      }
     }
 
     summary.totalSessions += 1;
@@ -245,9 +320,10 @@ export function buildTopicHistories(logs: LogItem[]): Map<string, TopicEvidenceS
       .map(h => h.retentionScore)
       .filter((s): s is number => s !== undefined && s > 0);
 
-    summary.averageRetentionScore = scoresWithValues.length > 0
-      ? scoresWithValues.reduce((a, b) => a + b, 0) / scoresWithValues.length
-      : (summary.latestRetentionScore || 5);
+    summary.averageRetentionScore =
+      scoresWithValues.length > 0
+        ? scoresWithValues.reduce((a, b) => a + b, 0) / scoresWithValues.length
+        : summary.latestRetentionScore || 7;
 
     const focusScores = summary.history
       .filter(h => !h.isMissed)
@@ -255,17 +331,22 @@ export function buildTopicHistories(logs: LogItem[]): Map<string, TopicEvidenceS
         const tot = (h.activeMins || 0) + (h.distractionMins || 0) + (h.recoveryMins || 0);
         return tot > 0 ? Math.round(((h.activeMins || 0) / tot) * 100) : 100;
       });
-    summary.averageFocusScore = focusScores.length > 0
-      ? Math.round(focusScores.reduce((a, b) => a + b, 0) / focusScores.length)
-      : 100;
+    summary.averageFocusScore =
+      focusScores.length > 0
+        ? Math.round(focusScores.reduce((a, b) => a + b, 0) / focusScores.length)
+        : 100;
 
     if (summary.totalQuestionsSolved > 0) {
       const correct = Math.max(0, summary.totalQuestionsSolved - summary.totalErrors);
       summary.accuracyRate = Math.round((correct / summary.totalQuestionsSolved) * 100);
     }
 
-    const adaptiveResult = calculateAdaptiveInterval(summary);
+    const adaptiveResult = calculateAdaptiveInterval(summary, SPACED_REPETITION_CONFIG, policy);
     summary.retrievalStreak = adaptiveResult.retrievalStreak;
+    summary.currentStageIndex = adaptiveResult.stageIndex;
+    summary.totalStages = policy.stages.length;
+    summary.isCompressed = adaptiveResult.isCompressed;
+    summary.daysUntilExam = adaptiveResult.daysUntilExam;
     summary.lastCalculatedIntervalDays = adaptiveResult.intervalDays;
     summary.slippedToTomorrow = adaptiveResult.slippedToTomorrow;
 
@@ -274,7 +355,8 @@ export function buildTopicHistories(logs: LogItem[]): Map<string, TopicEvidenceS
       summary.latestRetentionScore,
       summary.accuracyRate,
       summary.retrievalStreak,
-      summary.totalSessions
+      summary.totalSessions,
+      policy
     );
   }
 
@@ -282,18 +364,25 @@ export function buildTopicHistories(logs: LogItem[]): Map<string, TopicEvidenceS
 }
 
 /**
- * Smart Rescheduling & Spaced Repetition Interval Engine:
- * - High-Streak Topics (reviewCount >= 3 or last score >= 7):
- *   When a scheduled revision is missed, do NOT reset interval curves or drop streak to 0.
- *   Slip the due date forward to Tomorrow (+1d) while preserving the existing streak.
- * - Early-Stage Topics (reviewCount < 2 or last score < 5):
- *   Reschedule to Tomorrow (+1d) with short reinforcement spacing to rebuild stability.
+ * Exam-Date-Aware Dynamic Spaced Repetition Engine:
+ * Replays a topic's chronological Study/Revise session history against ALL fields of the
+ * user's active Settings policy:
+ * - `stages`, `highRetentionMultiplier`, `masteryStageSkip`, `weakRetentionDropStages`,
+ *   `lowRetentionResetStage`, `masteryRetentionThreshold`, `advanceRetentionThreshold`,
+ *   `holdRetentionThreshold`, `fragileRetentionThreshold`, `targetExamDate`,
+ *   `preExamCompressionDays`, `preExamMaxInterval`.
  */
 export function calculateAdaptiveInterval(
   summary: TopicEvidenceSummary,
-  config: SpacedRepetitionConfig = SPACED_REPETITION_CONFIG
+  config: SpacedRepetitionConfig = SPACED_REPETITION_CONFIG,
+  policy: IntervalSettings = loadLocalRevisionPolicy()
 ): {
   intervalDays: number;
+  stageIndex: number;
+  totalStages: number;
+  dueDate: string;
+  isCompressed: boolean;
+  daysUntilExam: number;
   confidenceScore: number;
   retrievalStreak: number;
   slippedToTomorrow?: boolean;
@@ -302,144 +391,138 @@ export function calculateAdaptiveInterval(
 } {
   const factors: string[] = [];
   const history = summary.history || [];
+  const totalStages = policy.stages.length;
 
   if (history.length === 0) {
+    const initial = computeDynamicNextReview(0, policy.holdRetentionThreshold, policy, getLocalDateString(0));
     return {
-      intervalDays: config.initialStudyIntervalDays,
+      intervalDays: initial.nextIntervalDays || policy.stages[0] || config.initialStudyIntervalDays,
+      stageIndex: initial.nextStageIndex,
+      totalStages,
+      dueDate: initial.dueDate,
+      isCompressed: initial.isCompressed,
+      daysUntilExam: initial.daysUntilExam,
       confidenceScore: 40,
       retrievalStreak: 0,
-      factors: ['Scheduled for tomorrow (+1d).'],
-      primaryReason: 'Scheduled for tomorrow (+1d)'
+      factors: [`Stage 1/${totalStages}`],
+      primaryReason: `Stage 1 • +${initial.nextIntervalDays || policy.stages[0] || 1}d`
     };
   }
 
-  let currentInterval = config.initialStudyIntervalDays;
+  let stageIndex = 0;
+  let currentInterval = policy.stages[0] || 1;
   let streak = 0;
-  let lastValidScore = 5;
+  let lastValidScore = policy.advanceRetentionThreshold;
   let completedReviews = 0;
   let slippedToTomorrow = false;
+  let lastDueDate = getLocalDateString(1);
+  let lastCompressed = false;
+  let lastDaysUntilExam = 500;
 
   for (let i = 0; i < history.length; i++) {
     const log = history[i];
+    const logDateStr =
+      log.dateKey && /^\d{4}-\d{2}-\d{2}$/.test(log.dateKey)
+        ? log.dateKey
+        : log.timestamp
+        ? getLocalDateString(0, new Date(log.timestamp))
+        : getLocalDateString(0);
 
     if (log.isMissed) {
-      // Smart Rescheduling Logic: Preserve Momentum
-      const isHighMomentum = completedReviews >= 3 || streak >= 3 || lastValidScore >= 7;
+      const isHighMomentum =
+        completedReviews >= 3 || streak >= 3 || lastValidScore >= policy.advanceRetentionThreshold;
       if (isHighMomentum) {
-        // Preserve streak & interval curve; slip due date to Tomorrow (+1d from missed date)
         slippedToTomorrow = true;
         currentInterval = 1;
       } else {
-        // Early-Stage Topic (reviewCount < 2 or last score < 5): short reinforcement spacing tomorrow
         streak = Math.max(0, streak - 1);
+        stageIndex = Math.max(
+          policy.lowRetentionResetStage,
+          stageIndex - policy.weakRetentionDropStages
+        );
         slippedToTomorrow = true;
-        currentInterval = config.failedRetrievalIntervalDays;
+        currentInterval = 1;
       }
+      lastDueDate = addDaysToDateStr(logDateStr, 1);
       continue;
     }
 
     slippedToTomorrow = false;
-    const score = log.retentionScore ?? 5;
+    const score = log.retentionScore ?? policy.advanceRetentionThreshold;
     lastValidScore = score;
     if (log.sessionType === 'Revise' || i > 0) {
       completedReviews += 1;
     }
 
-    const qCount = (log.mcqCount || 0) + (log.vsaCount || 0) + (log.saCount || 0) + (log.laCount || 0);
-    const errCount = log.errors || 0;
-    const accuracy = qCount > 0 ? Math.round(((qCount - errCount) / qCount) * 100) : undefined;
-    const hasFriction = Boolean(log.frictionAnalysis && log.frictionAnalysis.trim().length > 15);
-    const fTotal = (log.activeMins || 0) + (log.distractionMins || 0) + (log.recoveryMins || 0);
-    const fScore = fTotal > 0 ? Math.round(((log.activeMins || 0) / fTotal) * 100) : 100;
-
     if (i === 0) {
-      if (score >= config.retentionThresholds.strongMin && (errCount === 0 || accuracy === 100)) {
-        currentInterval = config.initialStudyStrongIntervalDays;
+      if (log.sessionType === 'Revise') {
+        // First logged entry is already an explicit revision: execute full policy transition
+        const res = computeDynamicNextReview(0, score, policy, logDateStr);
+        stageIndex = res.nextStageIndex;
+        currentInterval = res.nextIntervalDays;
+        lastCompressed = res.isCompressed;
+        lastDaysUntilExam = res.daysUntilExam;
+        lastDueDate = res.dueDate;
+        streak = score >= policy.advanceRetentionThreshold ? 1 : 0;
+      } else if (score >= policy.masteryRetentionThreshold) {
+        // Initial Study with mastery recall: execute policy transition starting at stage 0
+        const res = computeDynamicNextReview(0, score, policy, logDateStr);
+        stageIndex = res.nextStageIndex;
+        currentInterval = res.nextIntervalDays;
+        lastCompressed = res.isCompressed;
+        lastDaysUntilExam = res.daysUntilExam;
+        lastDueDate = res.dueDate;
+        streak = 1;
       } else {
-        currentInterval = config.initialStudyIntervalDays;
+        // Initial Study: start at Stage 1 (or reset stage if recall < holdRetentionThreshold)
+        const baseScore =
+          score < policy.holdRetentionThreshold ? score : policy.holdRetentionThreshold;
+        const res = computeDynamicNextReview(0, baseScore, policy, logDateStr);
+        stageIndex = res.nextStageIndex;
+        currentInterval = res.nextIntervalDays;
+        lastCompressed = res.isCompressed;
+        lastDaysUntilExam = res.daysUntilExam;
+        lastDueDate = res.dueDate;
+        streak = score >= policy.advanceRetentionThreshold ? 1 : 0;
       }
-      streak = score >= 7 ? 1 : 0;
     } else {
-      if (score <= config.retentionThresholds.failedMax || (accuracy !== undefined && accuracy < 40 && qCount >= 4)) {
-        streak = 0;
-        currentInterval = config.failedRetrievalIntervalDays;
-      } else if (score <= config.retentionThresholds.weakMax || (accuracy !== undefined && accuracy < 60 && qCount >= 4)) {
-        streak = Math.max(0, streak - 1);
-        currentInterval = Math.max(config.minIntervalDays, Math.min(2, currentInterval));
-      } else if (score <= config.retentionThresholds.moderateMax) {
+      const res = computeDynamicNextReview(stageIndex, score, policy, logDateStr);
+      stageIndex = res.nextStageIndex;
+      currentInterval = res.nextIntervalDays;
+      lastDueDate = res.dueDate;
+      lastCompressed = res.isCompressed;
+      lastDaysUntilExam = res.daysUntilExam;
+
+      if (score >= policy.advanceRetentionThreshold) {
         streak += 1;
-        const multiplier = config.progressionMultipliers.moderate;
-        currentInterval = Math.max(currentInterval + 1, Math.round(currentInterval * multiplier));
-      } else {
-        streak += 1;
-        if (streak === 1) {
-          currentInterval = score === 10 ? 4 : 3;
-        } else if (streak === 2) {
-          currentInterval = Math.max(6, Math.round(currentInterval * config.progressionMultipliers.strong));
-        } else if (streak === 3) {
-          currentInterval = Math.max(14, Math.round(currentInterval * config.progressionMultipliers.strong));
-        } else {
-          currentInterval = Math.max(28, Math.round(currentInterval * 2.0));
-        }
-      }
-
-      if (i === history.length - 1) {
-        if (accuracy !== undefined && qCount >= 5) {
-          if (accuracy >= config.accuracyThresholds.highAccuracy) {
-            currentInterval += config.modifiers.highAccuracyBonusDays;
-            factors.push(`${accuracy}% accuracy (+${config.modifiers.highAccuracyBonusDays}d)`);
-          } else if (accuracy < config.accuracyThresholds.lowAccuracy) {
-            currentInterval = Math.max(1, currentInterval - config.modifiers.lowAccuracyPenaltyDays);
-            factors.push(`${accuracy}% accuracy (-${config.modifiers.lowAccuracyPenaltyDays}d)`);
-          }
-        }
-
-        if (hasFriction) {
-          currentInterval = Math.max(1, currentInterval - config.modifiers.frictionPenaltyDays);
-          factors.push('Note recorded (-1d)');
-        }
-
-        if (fScore < 60) {
-          currentInterval = Math.max(1, Math.round(currentInterval * config.modifiers.lowFocusPenaltyFactor));
-          factors.push(`Focus ${fScore}%`);
-        }
+      } else if (score < policy.holdRetentionThreshold) {
+        streak = score <= policy.fragileRetentionThreshold ? 0 : Math.max(0, streak - 1);
       }
     }
   }
 
-  const finalInterval = Math.max(config.minIntervalDays, Math.min(config.maxIntervalDays, Math.round(currentInterval)));
+  const finalInterval = Math.max(1, Math.round(currentInterval));
   const latestLog = history[history.length - 1];
-  const latestScore = latestLog.retentionScore ?? lastValidScore;
-  let primaryReason = '';
 
+  let primaryReason = `Stage ${stageIndex + 1}/${totalStages} • +${finalInterval}d`;
   if (latestLog.isMissed) {
-    if (completedReviews >= 3 || streak >= 3 || lastValidScore >= 7) {
-      primaryReason = `Moved to tomorrow • Streak ${streak} preserved`;
-      factors.unshift(`Streak ${streak} preserved • Rescheduled for tomorrow.`);
-    } else {
-      primaryReason = `Moved to tomorrow • Short reinforcement`;
-      factors.unshift('Scheduled for tomorrow to build stability.');
-    }
-  } else if (history.length === 1) {
-    primaryReason = `Next review in ${finalInterval}d`;
-    factors.unshift(`First review in ${finalInterval}d.`);
-  } else if (latestScore <= config.retentionThresholds.failedMax) {
-    primaryReason = `Score ${latestScore}/10 • Review in 1d`;
-    factors.unshift(`Score ${latestScore}/10 • Scheduled for tomorrow.`);
-  } else if (latestScore <= config.retentionThresholds.weakMax) {
-    primaryReason = `Score ${latestScore}/10 • Review in ${finalInterval}d`;
-    factors.unshift(`Score ${latestScore}/10 • ${finalInterval}d spacing.`);
-  } else {
-    primaryReason = `Score ${latestScore}/10 • Streak ${streak} (+${finalInterval}d)`;
-    factors.unshift(`Score ${latestScore}/10 • Streak ${streak}.`);
+    primaryReason = `Rescheduled • +1d`;
+    factors.push('Missed session slipped to tomorrow.');
+  } else if (lastCompressed) {
+    factors.push(`Pre-exam window (${lastDaysUntilExam}d left)`);
   }
 
-  let confidence = Math.min(85, 40 + history.length * 15);
+  let confidence = Math.min(85, 40 + history.length * 12);
   if (summary.totalQuestionsSolved >= 5) confidence = Math.min(100, confidence + 10);
   if (latestLog.retentionScore !== undefined) confidence = Math.min(100, confidence + 5);
 
   return {
     intervalDays: finalInterval,
+    stageIndex,
+    totalStages,
+    dueDate: lastDueDate,
+    isCompressed: lastCompressed,
+    daysUntilExam: lastDaysUntilExam,
     confidenceScore: confidence,
     retrievalStreak: streak,
     slippedToTomorrow,
@@ -450,27 +533,28 @@ export function calculateAdaptiveInterval(
 
 export function generateAdaptiveRecommendations(
   logs: LogItem[],
-  referenceDateStr?: string
+  referenceDateStr?: string,
+  policy: IntervalSettings = loadLocalRevisionPolicy()
 ): RevisionRecommendation[] {
   const refDateStr = referenceDateStr || getLocalDateString(0);
   const refDate = new Date(`${refDateStr}T00:00:00`);
-  const topicHistories = buildTopicHistories(logs);
+  const topicHistories = buildTopicHistories(logs, policy);
   const recommendations: RevisionRecommendation[] = [];
 
   for (const summary of topicHistories.values()) {
-    const { intervalDays, confidenceScore, retrievalStreak, factors, primaryReason } = calculateAdaptiveInterval(summary);
+    const {
+      intervalDays,
+      stageIndex,
+      totalStages,
+      dueDate,
+      isCompressed,
+      confidenceScore,
+      retrievalStreak,
+      factors,
+      primaryReason
+    } = calculateAdaptiveInterval(summary, SPACED_REPETITION_CONFIG, policy);
 
-    const lastDate = new Date(summary.lastStudiedAt || Date.now());
-    lastDate.setHours(0, 0, 0, 0);
-
-    const targetDate = new Date(lastDate);
-    targetDate.setDate(targetDate.getDate() + intervalDays);
-
-    const targetYear = targetDate.getFullYear();
-    const targetMonth = String(targetDate.getMonth() + 1).padStart(2, '0');
-    const targetDay = String(targetDate.getDate()).padStart(2, '0');
-    const targetReviewDate = `${targetYear}-${targetMonth}-${targetDay}`;
-
+    const targetDate = new Date(`${dueDate}T00:00:00`);
     const diffTime = targetDate.getTime() - refDate.getTime();
     const daysOverdueOrUntil = Math.round(diffTime / (1000 * 60 * 60 * 24));
 
@@ -485,7 +569,7 @@ export function generateAdaptiveRecommendations(
       urgency = 'stable';
     }
 
-    const evidenceSummary = `${summary.totalSessions} sessions • R ${summary.averageRetentionScore.toFixed(1)}/10 • Streak ${retrievalStreak}`;
+    const evidenceSummary = `${summary.totalSessions} sessions • S${stageIndex + 1}/${totalStages} • R ${summary.averageRetentionScore.toFixed(1)}/10`;
 
     recommendations.push({
       topicKey: summary.topicKey,
@@ -493,7 +577,10 @@ export function generateAdaptiveRecommendations(
       topic: summary.topicName,
       chapter: summary.subTopicName,
       recommendedIntervalDays: intervalDays,
-      targetReviewDate,
+      targetReviewDate: dueDate,
+      stageIndex,
+      totalStages,
+      isCompressed,
       retentionBand: summary.retentionBand,
       confidenceScore,
       urgency,

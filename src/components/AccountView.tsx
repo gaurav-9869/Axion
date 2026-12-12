@@ -3,7 +3,15 @@ import { UserSettings } from '../types';
 import { useSubjects } from '../context/SubjectContext';
 import { auth, onAuthStateChanged, syncGoogleAuthWithFirebase } from '../firebase';
 import { migrateLocalLogsToFirestore, migrateLocalStorageToFirestore, getStudyLogs, saveUserSettings } from '../services/dbService';
-import { saveOAuthTokens, GOOGLE_OAUTH_SCOPES, getGoogleClientId } from '../lib/auth';
+import {
+  saveOAuthTokens,
+  clearOAuthTokens,
+  generateOAuthState,
+  GOOGLE_IDENTITY_SCOPES,
+  hasGrantedCalendarScope,
+  requestIncrementalCalendarAccess,
+  getGoogleClientId
+} from '../lib/auth';
 import { AxIcon } from './AxionIcons';
 
 declare var google: any;
@@ -16,6 +24,7 @@ interface AccountViewProps {
 export default function AccountView({ userSettings, setUserSettings }: AccountViewProps) {
   const { subjects, getSubjectConfig } = useSubjects();
   const [hasToken, setHasToken] = useState(false);
+  const [calendarConnected, setCalendarConnected] = useState(() => hasGrantedCalendarScope());
   const [userProfile, setUserProfile] = useState<{ name: string; picture: string; email: string } | null>(null);
   const [isSavingProfile, setIsSavingProfile] = useState(false);
 
@@ -38,6 +47,7 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
   useEffect(() => {
     const token = localStorage.getItem('gcal_token');
     const expires = localStorage.getItem('gcal_token_expires');
+    setCalendarConnected(hasGrantedCalendarScope());
 
     if (token && expires && Number(expires) > Date.now()) {
       setHasToken(true);
@@ -64,8 +74,7 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
         });
       }
     } else {
-      localStorage.removeItem('gcal_token');
-      localStorage.removeItem('gcal_token_expires');
+      clearOAuthTokens();
       setHasToken(false);
     }
 
@@ -95,31 +104,42 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
       if (!clientId) return;
       if (typeof google === 'undefined' || !google.accounts?.oauth2) return;
 
+      const expectedState = generateOAuthState();
+
       const client = google.accounts.oauth2.initTokenClient({
         client_id: clientId,
-        scope: GOOGLE_OAUTH_SCOPES,
+        scope: GOOGLE_IDENTITY_SCOPES,
+        include_granted_scopes: true,
+        state: expectedState,
         prompt: 'consent',
         callback: async (response: any) => {
           if (response.error) {
             console.error("[Google OAuth] Authorization failed:", response);
-          } else {
-            saveOAuthTokens(response.access_token, response.expires_in || 3600);
-            setHasToken(true);
-            fetchUserProfile(response.access_token);
+            return;
+          }
+          if (response.state !== expectedState) {
+            console.error("[Google OAuth] Rejected OAuth response due to state mismatch.");
+            return;
+          }
+          saveOAuthTokens(response.access_token, response.expires_in || 3600, response.scope);
+          setHasToken(true);
+          setCalendarConnected(hasGrantedCalendarScope());
+          fetchUserProfile(response.access_token);
 
-            try {
-              const firebaseUser = await syncGoogleAuthWithFirebase(null, response.access_token);
-              if (firebaseUser) {
-                await migrateLocalLogsToFirestore(firebaseUser.uid);
-                await migrateLocalStorageToFirestore(firebaseUser.uid);
-              }
-            } catch (fbErr: any) {
-              console.error("Auth sync failed:", fbErr);
+          try {
+            const firebaseUser = await syncGoogleAuthWithFirebase(null, response.access_token);
+            if (firebaseUser) {
+              await migrateLocalLogsToFirestore(firebaseUser.uid);
+              await migrateLocalStorageToFirestore(firebaseUser.uid);
             }
+          } catch (fbErr: any) {
+            console.error("Auth sync failed:", fbErr);
           }
         },
         error_callback: (nonOAuthErr: any) => {
-          console.error("[Google OAuth] Authorization client error:", nonOAuthErr);
+          if (nonOAuthErr?.type !== 'popup_closed') {
+            console.warn("[Google OAuth] Authorization client notice:", nonOAuthErr?.type || nonOAuthErr?.message || nonOAuthErr);
+          }
         }
       });
       client.requestAccessToken();
@@ -128,12 +148,19 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
     }
   };
 
+  const handleGrantCalendarAccess = async () => {
+    const token = await requestIncrementalCalendarAccess();
+    if (token) {
+      setCalendarConnected(true);
+    }
+  };
+
   const handleDisconnect = async () => {
-    localStorage.removeItem('gcal_token');
+    clearOAuthTokens();
     localStorage.removeItem('gcal_profile');
-    localStorage.removeItem('gcal_token_expires');
     window.dispatchEvent(new CustomEvent('axion-profile-updated', { detail: null }));
     setHasToken(false);
+    setCalendarConnected(false);
     setUserProfile(null);
     try {
       await auth.signOut();
@@ -165,9 +192,19 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
       userSettings,
       cloudLogs: logsList
     };
+    const excludedExportKeys = new Set([
+      'axion_gemini_api_key',
+      'gemini_api_key',
+      'gcal_token',
+      'gcal_token_expires'
+    ]);
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key && (key.startsWith('pcbm_') || key.startsWith('axion_'))) {
+      if (
+        key &&
+        !excludedExportKeys.has(key) &&
+        (key.startsWith('pcbm_') || key.startsWith('axion_'))
+      ) {
         try {
           data[key] = JSON.parse(localStorage.getItem(key) || '');
         } catch (e) {
@@ -184,17 +221,19 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
     URL.revokeObjectURL(url);
   };
 
-  const allKnownSubjects = Array.from(
-    new Set([...subjects.map(s => s.id), ...(userSettings.activeSubjects || [])])
-  );
+  const allKnownSubjects = Array.from(new Set(subjects.map(s => s.id)));
+  const displayName = userSettings.name?.trim() || userProfile?.name || 'Profile';
+  const displaySubtitle = [userSettings.className?.trim(), hasToken ? userProfile?.email : '']
+    .filter(Boolean)
+    .join(' · ');
 
   return (
-    <div className="flex flex-col gap-6 w-full max-w-5xl mx-auto text-slate-100 ax-enter">
+    <div className="flex flex-col gap-6 w-full max-w-5xl mx-auto ax-text">
       {/* Profile Card */}
       <div className="axion-surface-l2 p-6 flex flex-col gap-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/[0.06] pb-5">
-          <div className="flex items-center gap-4">
-            <div className="w-14 h-14 rounded-2xl border border-white/15 bg-slate-900 overflow-hidden flex items-center justify-center shrink-0 text-xl font-bold text-emerald-400 shadow-lg">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b ax-border-subtle pb-5">
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="w-14 h-14 rounded-2xl border ax-border-glass ax-well-chip overflow-hidden flex items-center justify-center shrink-0 text-xl font-bold ax-status-emerald">
               {userProfile?.picture ? (
                 <img
                   src={userProfile.picture}
@@ -206,52 +245,59 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
                 userSettings.name ? userSettings.name.charAt(0).toUpperCase() : 'A'
               )}
             </div>
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <h2 className="text-lg font-bold text-white tracking-tight">Profile</h2>
-              <span
-                className={`px-2.5 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase border ${
-                  hasToken
-                    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
-                    : 'bg-white/[0.06] text-slate-400 border-white/10'
-                }`}
-              >
-                {hasToken ? 'Connected' : 'Local'}
-              </span>
+            <div className="flex flex-col min-w-0">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <h2 className="text-lg font-bold ax-text tracking-tight truncate">
+                  {displayName}
+                </h2>
+                <span
+                  className={`px-2.5 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase border shrink-0 ${
+                    hasToken
+                      ? 'ax-accent-pill'
+                      : 'ax-well-chip ax-text-muted'
+                  }`}
+                >
+                  {hasToken ? 'Connected' : 'Local'}
+                </span>
+              </div>
+              {displaySubtitle && (
+                <p className="text-xs ax-text-muted truncate mt-0.5">{displaySubtitle}</p>
+              )}
             </div>
           </div>
 
           <button
             onClick={handleManualSaveProfile}
             disabled={isSavingProfile}
-            className="ax-tap px-4 py-2.5 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs flex items-center gap-2 cursor-pointer self-start sm:self-center shadow-lg"
+            className="ax-pressable ax-accent-btn border px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer self-start sm:self-center"
           >
-            <AxIcon name="tick" className="w-5 h-5 text-slate-950" />
+            <AxIcon name="tick" className="w-5 h-5" />
             <span>{isSavingProfile ? 'Saving...' : 'Save'}</span>
           </button>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="flex flex-col gap-1.5">
-            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+            <label className="text-[10px] font-bold ax-text-muted uppercase tracking-wider">
               Name
             </label>
             <input
               type="text"
               value={userSettings.name}
               onChange={e => setUserSettings(prev => ({ ...prev, name: e.target.value }))}
-              className="w-full ios-glass-input p-3 text-xs text-white"
+              className="w-full ios-glass-input p-3 text-xs ax-text"
               placeholder="e.g., Rahul Sharma"
             />
           </div>
           <div className="flex flex-col gap-1.5">
-            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+            <label className="text-[10px] font-bold ax-text-muted uppercase tracking-wider">
               Track
             </label>
             <input
               type="text"
               value={userSettings.className}
               onChange={e => setUserSettings(prev => ({ ...prev, className: e.target.value }))}
-              className="w-full ios-glass-input p-3 text-xs text-white"
+              className="w-full ios-glass-input p-3 text-xs ax-text"
               placeholder="e.g., 11th PCBM"
             />
           </div>
@@ -260,10 +306,10 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
 
       {/* Syllabus Card */}
       <div className="axion-surface-l2 p-6 flex flex-col gap-5">
-        <div className="border-b border-white/[0.06] pb-3.5 flex items-center justify-between">
+        <div className="border-b ax-border-subtle pb-3.5 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <AxIcon name="pages" className="w-5 h-5 text-sky-400" />
-            <h3 className="text-sm font-bold text-white tracking-tight">Syllabus</h3>
+            <AxIcon name="pages" className="w-5 h-5 ax-status-sky" />
+            <h3 className="text-sm font-bold ax-text tracking-tight">Syllabus</h3>
           </div>
         </div>
 
@@ -275,7 +321,7 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
             return (
               <div
                 key={sub}
-                className="glass-inner-well p-4 rounded-2xl flex flex-col gap-3 border border-white/[0.06]"
+                className="glass-inner-well p-4 rounded-2xl flex flex-col gap-3"
               >
                 <div className="flex items-center justify-between">
                   <span
@@ -291,7 +337,7 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
                 </div>
 
                 <div className="flex flex-col gap-1">
-                  <label className="text-[10px] font-bold text-slate-400 uppercase">
+                  <label className="text-[10px] font-bold ax-text-muted uppercase">
                     Total Pages
                   </label>
                   <div className="relative">
@@ -308,17 +354,17 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
                           }
                         }))
                       }
-                      className="w-full ios-glass-input p-2.5 pr-8 text-xs font-mono text-white tabular-nums"
+                      className="w-full ios-glass-input p-2.5 pr-8 text-xs font-mono ax-text tabular-nums"
                       placeholder="650"
                     />
-                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[10px] text-slate-500 font-mono uppercase">
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[10px] ax-text-muted font-mono uppercase">
                       pg
                     </span>
                   </div>
                 </div>
 
                 <div className="flex flex-col gap-1">
-                  <label className="text-[10px] font-bold text-slate-400 uppercase">
+                  <label className="text-[10px] font-bold ax-text-muted uppercase">
                     Target
                   </label>
                   <input
@@ -333,7 +379,7 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
                         }
                       }))
                     }
-                    className="w-full ios-glass-input p-2.5 text-xs text-white"
+                    className="w-full ios-glass-input p-2.5 text-xs ax-text"
                     placeholder="Nov"
                   />
                 </div>
@@ -344,18 +390,19 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
       </div>
 
       {/* Calendar & Backup */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="axion-surface-l2 p-6 flex flex-col justify-between gap-5">
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <AxIcon name="calendar" className="w-5 h-5 text-emerald-400" />
-                <h3 className="text-sm font-bold text-white tracking-tight">Calendar</h3>
+                <AxIcon name="calendar" className="w-5 h-5 ax-status-emerald" />
+                <h3 className="text-sm font-bold ax-text tracking-tight">Calendar</h3>
               </div>
               <span
                 className={`w-2.5 h-2.5 rounded-full ${
-                  hasToken ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'
+                  hasToken ? 'animate-pulse' : 'opacity-40'
                 }`}
+                style={{ backgroundColor: hasToken ? 'var(--accent-primary)' : 'var(--ink-muted)' }}
               />
             </div>
 
@@ -365,18 +412,18 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
                   src={userProfile.picture}
                   alt="Profile"
                   referrerPolicy="no-referrer"
-                  className="w-11 h-11 rounded-full border border-white/20"
+                  className="w-11 h-11 rounded-full border ax-border-glass"
                 />
               ) : (
-                <div className="w-11 h-11 bg-white/[0.08] flex items-center justify-center rounded-full border border-white/15">
-                  <AxIcon name="account" className="w-5 h-5 text-white ax-icon-white" />
+                <div className="w-11 h-11 ax-well-chip flex items-center justify-center rounded-full">
+                  <AxIcon name="account" className="w-5 h-5 ax-text" />
                 </div>
               )}
               <div className="min-w-0 flex-1">
-                <div className="font-bold text-white text-sm truncate">
+                <div className="font-bold ax-text text-sm truncate">
                   {userProfile ? userProfile.name : 'Not Connected'}
                 </div>
-                <div className="text-xs text-slate-400 truncate mt-0.5 font-mono">
+                <div className="text-xs ax-text-muted truncate mt-0.5 font-mono">
                   {hasToken ? userProfile?.email : 'Google Account'}
                 </div>
               </div>
@@ -384,18 +431,29 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
           </div>
 
           {hasToken ? (
-            <button
-              onClick={handleDisconnect}
-              className="ax-tap w-full text-xs px-5 py-3 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 cursor-pointer transition-colors font-bold"
-            >
-              Disconnect
-            </button>
+            <div className="flex flex-col gap-2">
+              {!calendarConnected && (
+                <button
+                  onClick={handleGrantCalendarAccess}
+                  className="ax-tap ax-accent-btn border w-full text-xs px-5 py-3 rounded-xl cursor-pointer font-bold flex items-center justify-center gap-2"
+                >
+                  <AxIcon name="calendar" className="w-4 h-4" />
+                  <span>Connect Calendar</span>
+                </button>
+              )}
+              <button
+                onClick={handleDisconnect}
+                className="ax-tap w-full text-xs px-5 py-3 rounded-xl border border-rose-500/40 bg-rose-500/10 ax-status-rose hover:bg-rose-500/20 cursor-pointer font-bold"
+              >
+                Disconnect
+              </button>
+            </div>
           ) : (
             <button
               onClick={handleConnect}
-              className="ax-tap w-full text-xs px-5 py-3 rounded-xl bg-white text-slate-950 hover:bg-slate-200 cursor-pointer transition-all font-bold shadow-lg flex items-center justify-center gap-2"
+              className="ax-tap ax-accent-btn border w-full text-xs px-5 py-3 rounded-xl cursor-pointer font-bold flex items-center justify-center gap-2"
             >
-              <AxIcon name="resync" className="w-5 h-5 text-slate-950" />
+              <AxIcon name="resync" className="w-5 h-5" />
               <span>Sign In with Google</span>
             </button>
           )}
@@ -405,25 +463,25 @@ export default function AccountView({ userSettings, setUserSettings }: AccountVi
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <AxIcon name="export" className="w-5 h-5 text-sky-400" />
-                <h3 className="text-sm font-bold text-white tracking-tight">Backup</h3>
+                <AxIcon name="export" className="w-5 h-5 ax-status-sky" />
+                <h3 className="text-sm font-bold ax-text tracking-tight">Backup</h3>
               </div>
-              <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded">
+              <span className="ax-accent-pill border text-[10px] font-mono px-2 py-0.5 rounded">
                 Active
               </span>
             </div>
 
             <div className="glass-inner-well p-4 rounded-2xl flex items-center justify-between text-xs">
-              <span className="text-slate-400">Account Backup</span>
-              <span className="font-mono text-emerald-400 font-semibold">Ready</span>
+              <span className="ax-text-muted">Account Backup</span>
+              <span className="font-mono ax-status-emerald font-semibold">Ready</span>
             </div>
           </div>
 
           <button
             onClick={exportData}
-            className="ax-tap w-full text-xs px-5 py-3 rounded-xl bg-white/[0.08] border border-white/15 text-white hover:bg-white/[0.14] cursor-pointer transition-colors flex items-center justify-center gap-2 font-bold"
+            className="ax-tap ax-well-chip w-full text-xs px-5 py-3 rounded-xl hover:opacity-90 cursor-pointer flex items-center justify-center gap-2 font-bold ax-text"
           >
-            <AxIcon name="export" className="w-5 h-5 text-emerald-400" />
+            <AxIcon name="export" className="w-5 h-5 ax-status-emerald" />
             <span>Export Data</span>
           </button>
         </div>

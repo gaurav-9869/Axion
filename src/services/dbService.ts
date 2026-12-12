@@ -131,7 +131,6 @@ export async function saveStudyLog(log: LogItem): Promise<void> {
   // Save to Firestore silently if user is active
   if (auth.currentUser) {
     if (!navigator.onLine) {
-      sound.playClick();
       return;
     }
     const uid = auth.currentUser.uid;
@@ -139,9 +138,7 @@ export async function saveStudyLog(log: LogItem): Promise<void> {
     try {
       const docRef = doc(db, 'users', uid, 'logs', logId);
       await setDoc(docRef, cleanUndefined(cleanLog), { merge: true });
-      sound.playChime();
     } catch (error: any) {
-      sound.playError();
       try {
         handleFirestoreError(error, OperationType.WRITE, path);
       } catch (errInfo) {
@@ -158,7 +155,6 @@ export async function saveStudyLog(log: LogItem): Promise<void> {
     } catch (e) {
       console.warn("Local log cache notice:", e);
     }
-    sound.playClick();
   }
 }
 
@@ -178,7 +174,6 @@ export async function saveStudyLogsBatch(logs: LogItem[]): Promise<void> {
         batch.set(docRef, cleanUndefined(cleanLog), { merge: true });
       }
       await batch.commit();
-      sound.playChime();
     } catch (error: any) {
       console.warn("Firestore batch write failed, falling back to sequential writes:", error);
       for (const log of logs) {
@@ -292,7 +287,6 @@ export async function deleteStudyLog(logId: string): Promise<void> {
 
   if (auth.currentUser) {
     if (!navigator.onLine) {
-      sound.playError();
       return;
     }
     const uid = auth.currentUser.uid;
@@ -300,17 +294,13 @@ export async function deleteStudyLog(logId: string): Promise<void> {
     try {
       const docRef = doc(db, 'users', uid, 'logs', logId);
       await deleteDoc(docRef);
-      sound.playClick();
     } catch (error: any) {
-      sound.playError();
       try {
         handleFirestoreError(error, OperationType.DELETE, path);
       } catch (errInfo) {
         console.warn("Handled Firestore write exception in deleteStudyLog:", errInfo);
       }
     }
-  } else {
-    sound.playClick();
   }
 }
 
@@ -744,7 +734,9 @@ export async function migrateLocalStorageToFirestore(uid?: string): Promise<{ su
     }
     planKeysToRemove.forEach(k => localStorage.removeItem(k));
 
-    sound.playSuccess();
+    if (count > 0) {
+      sound.playLogSave();
+    }
     return { success: true, count };
   } catch (e) {
     console.error('Migration error:', e);
@@ -838,10 +830,8 @@ export async function saveWeeklyReflection(reflection: { whatWentWell: string; c
         conceptualGaps: reflection.conceptualGaps,
         timestamp: Date.now()
       }));
-      showToast("Reflection saved to Cloud!", "success");
     } catch (error: any) {
       console.warn("Firestore saveWeeklyReflection failed:", error);
-      showToast(`Firestore Error: ${error.message || error}`, "error");
     }
   }
 }

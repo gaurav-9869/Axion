@@ -17,7 +17,11 @@ import {
   DailyChatMessage,
   DailyChatThread,
   ChatOperationRecord,
+  LogItem,
+  PlanItem,
   getLocalDateString,
+  getTotalStudyTime,
+  deduplicateLogs,
   SessionMode
 } from '../types';
 import { cleanUndefined, handleFirestoreError, OperationType } from './dbService';
@@ -31,10 +35,755 @@ import {
   CreatePlanInput,
   CreateSessionInput
 } from './axionActionService';
+import { buildRevisionTopicGroups } from './revisionService';
+import { getIntervalSettings, getDaysUntilExam } from './settingsService';
 import { parseNaturalDate } from '../utils/dateParser';
 import { generateWithGemini, sendChatMessage } from '../lib/gemini';
+import { addDaysToDateStr } from '../lib/revision/policy';
 
 export { generateWithGemini, sendChatMessage };
+
+export type ChatContextMode = 'minimal' | 'overview' | 'filtered' | 'full';
+
+export interface ChatDateRangeFilter {
+  startDate: string; // YYYY-MM-DD inclusive
+  endDate: string;   // YYYY-MM-DD inclusive
+  label: string;
+}
+
+export interface ChatContextFilter {
+  mode: ChatContextMode;
+  dateRange: ChatDateRangeFilter | null;
+  subjects: string[] | null;
+  topicKeywords: string[] | null;
+  includeRevisionQueue?: boolean;
+}
+
+const MONTH_NAME_MAP: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12
+};
+
+function formatYMD(year: number, month1Based: number, day: number): string {
+  return `${year}-${String(month1Based).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function getLastDayOfMonth(year: number, month1Based: number): number {
+  return new Date(year, month1Based, 0).getDate();
+}
+
+function getStartOfCalendarWeekMonday(dateStr: string): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  const day = dt.getDay(); // 0=Sun, 1=Mon, ...
+  const diffToMonday = day === 0 ? -6 : 1 - day;
+  return addDaysToDateStr(dateStr, diffToMonday);
+}
+
+/**
+ * Extracts an exact calendar date range filter from natural language time expressions
+ * (e.g., "this week", "last week", "week", "past 10 days", "this month", "yesterday", "in Nov").
+ */
+export function parseChatDateRangeFilter(
+  text: string,
+  todayStr: string = getLocalDateString(0)
+): ChatDateRangeFilter | null {
+  const lower = text.toLowerCase();
+
+  // Explicit all-time cues bypass date filtering so full history is sent
+  if (
+    /\b(all[\s-]time|entire\s+history|complete\s+history|full\s+history|whole\s+history|lifetime|from\s+the\s+beginning|ever\s+(studied|logged|done|solved|revised))\b/i.test(
+      lower
+    )
+  ) {
+    return null;
+  }
+
+  const [currYear, currMonth] = todayStr.split('-').map(Number);
+
+  // 1. Explicit ISO date(s) YYYY-MM-DD
+  const isoMatches = text.match(/\b(20\d{2}-\d{2}-\d{2})\b/g);
+  if (isoMatches && isoMatches.length > 0) {
+    const sorted = [...isoMatches].sort();
+    const startDate = sorted[0];
+    const endDate = sorted[sorted.length - 1];
+    return {
+      startDate,
+      endDate,
+      label: startDate === endDate ? startDate : `${startDate} to ${endDate}`
+    };
+  }
+
+  // 2. "last/past N days" or "N days"
+  const nDaysMatch = lower.match(/\b(?:last|past|previous|in\s+the\s+last|in\s+the\s+past)?\s*(\d{1,3})\s*days?\b/);
+  if (nDaysMatch) {
+    const n = Math.max(1, Math.min(365, parseInt(nDaysMatch[1], 10)));
+    return {
+      startDate: addDaysToDateStr(todayStr, -(n - 1)),
+      endDate: todayStr,
+      label: `Last ${n} days`
+    };
+  }
+
+  if (/\b(past|last)\s+(few|several)\s+days\b/i.test(lower)) {
+    return {
+      startDate: addDaysToDateStr(todayStr, -4),
+      endDate: todayStr,
+      label: 'Last 5 days'
+    };
+  }
+
+  if (/\b(couple\s+of\s+days|past\s+2\s+days|last\s+2\s+days)\b/i.test(lower)) {
+    return {
+      startDate: addDaysToDateStr(todayStr, -1),
+      endDate: todayStr,
+      label: 'Last 2 days'
+    };
+  }
+
+  // 3. Multi-week / fortnight
+  const nWeeksMatch = lower.match(/\b(?:last|past|previous)?\s*(\d{1,2})\s*weeks?\b/);
+  if (nWeeksMatch) {
+    const n = Math.max(1, Math.min(52, parseInt(nWeeksMatch[1], 10)));
+    return {
+      startDate: addDaysToDateStr(todayStr, -(n * 7 - 1)),
+      endDate: todayStr,
+      label: `Last ${n} week${n > 1 ? 's' : ''}`
+    };
+  }
+
+  if (/\bfortnight\b/i.test(lower)) {
+    return {
+      startDate: addDaysToDateStr(todayStr, -13),
+      endDate: todayStr,
+      label: 'Last 14 days'
+    };
+  }
+
+  // 4. Last week / previous week -> prior Mon..Sun
+  if (/\b(last|previous|prev)\s+week\b/i.test(lower)) {
+    const thisMon = getStartOfCalendarWeekMonday(todayStr);
+    const prevMon = addDaysToDateStr(thisMon, -7);
+    const prevSun = addDaysToDateStr(thisMon, -1);
+    return {
+      startDate: prevMon,
+      endDate: prevSun,
+      label: `Last week (${prevMon} to ${prevSun})`
+    };
+  }
+
+  // 5. This week -> current Mon..today
+  if (/\bthis\s+week\b/i.test(lower)) {
+    const thisMon = getStartOfCalendarWeekMonday(todayStr);
+    return {
+      startDate: thisMon,
+      endDate: todayStr,
+      label: `This week (${thisMon} to ${todayStr})`
+    };
+  }
+
+  // 6. General week / weekly / past week / a week -> rolling 7 days
+  if (/\b(week|weekly|7d|past\s+week|a\s+week)\b/i.test(lower)) {
+    return {
+      startDate: addDaysToDateStr(todayStr, -6),
+      endDate: todayStr,
+      label: 'Last 7 days'
+    };
+  }
+
+  // 7. Multi-month
+  const nMonthsMatch = lower.match(/\b(?:last|past|previous)?\s*(\d{1,2})\s*months?\b/);
+  if (nMonthsMatch) {
+    const n = Math.max(1, Math.min(24, parseInt(nMonthsMatch[1], 10)));
+    return {
+      startDate: addDaysToDateStr(todayStr, -(n * 30 - 1)),
+      endDate: todayStr,
+      label: `Last ${n} month${n > 1 ? 's' : ''}`
+    };
+  }
+
+  // 8. Last month / previous month
+  if (/\b(last|previous|prev)\s+month\b/i.test(lower)) {
+    const y = currMonth === 1 ? currYear - 1 : currYear;
+    const m = currMonth === 1 ? 12 : currMonth - 1;
+    const startDate = formatYMD(y, m, 1);
+    const endDate = formatYMD(y, m, getLastDayOfMonth(y, m));
+    return { startDate, endDate, label: `Last month (${startDate} to ${endDate})` };
+  }
+
+  // 9. This month
+  if (/\bthis\s+month\b/i.test(lower)) {
+    const startDate = formatYMD(currYear, currMonth, 1);
+    return { startDate, endDate: todayStr, label: `This month (${startDate} to ${todayStr})` };
+  }
+
+  // 10. General month / monthly -> rolling 30 days
+  if (/\b(month|monthly|30d|past\s+month|a\s+month)\b/i.test(lower)) {
+    return {
+      startDate: addDaysToDateStr(todayStr, -29),
+      endDate: todayStr,
+      label: 'Last 30 days'
+    };
+  }
+
+  // 11. Yesterday / Today
+  if (/\byesterday\b/i.test(lower)) {
+    const yest = addDaysToDateStr(todayStr, -1);
+    return { startDate: yest, endDate: yest, label: `Yesterday (${yest})` };
+  }
+
+  if (/\btoday(?:'s)?\b/i.test(lower)) {
+    return { startDate: todayStr, endDate: todayStr, label: `Today (${todayStr})` };
+  }
+
+  // 12. Specific Month (+ optional Day or Year), e.g., "in November", "Dec 5", "5 Dec", "Oct 2026"
+  const monthDayMatch = lower.match(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(20\d{2}))?\b/
+  );
+  if (monthDayMatch) {
+    const m = MONTH_NAME_MAP[monthDayMatch[1]];
+    const d = parseInt(monthDayMatch[2], 10);
+    const y = monthDayMatch[3] ? parseInt(monthDayMatch[3], 10) : m > currMonth ? currYear - 1 : currYear;
+    if (m && d >= 1 && d <= getLastDayOfMonth(y, m)) {
+      const exact = formatYMD(y, m, d);
+      return { startDate: exact, endDate: exact, label: exact };
+    }
+  }
+
+  const dayMonthMatch = lower.match(
+    /\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s*,?\s*(20\d{2}))?\b/
+  );
+  if (dayMonthMatch) {
+    const d = parseInt(dayMonthMatch[1], 10);
+    const m = MONTH_NAME_MAP[dayMonthMatch[2]];
+    const y = dayMonthMatch[3] ? parseInt(dayMonthMatch[3], 10) : m > currMonth ? currYear - 1 : currYear;
+    if (m && d >= 1 && d <= getLastDayOfMonth(y, m)) {
+      const exact = formatYMD(y, m, d);
+      return { startDate: exact, endDate: exact, label: exact };
+    }
+  }
+
+  const namedMonthMatch = lower.match(
+    /\b(?:in|during|for|from|of)?\s*(january|february|march|april|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)(?:\s+(20\d{2}))?\b/
+  );
+  if (namedMonthMatch) {
+    const m = MONTH_NAME_MAP[namedMonthMatch[1]];
+    if (m) {
+      const y = namedMonthMatch[2]
+        ? parseInt(namedMonthMatch[2], 10)
+        : m > currMonth
+        ? currYear - 1
+        : currYear;
+      const startDate = formatYMD(y, m, 1);
+      const endDate = formatYMD(y, m, getLastDayOfMonth(y, m));
+      return { startDate, endDate, label: `${namedMonthMatch[1].toUpperCase()} ${y}` };
+    }
+  }
+
+  // 13. This year / last year
+  if (/\bthis\s+year\b/i.test(lower)) {
+    return { startDate: `${currYear}-01-01`, endDate: todayStr, label: `This year (${currYear})` };
+  }
+  if (/\blast\s+year\b/i.test(lower)) {
+    const py = currYear - 1;
+    return { startDate: `${py}-01-01`, endDate: `${py}-12-31`, label: `Last year (${py})` };
+  }
+
+  return null;
+}
+
+function parseChatSubjectFilter(text: string, logs: LogItem[] = []): string[] | null {
+  const lower = text.toLowerCase();
+  if (/\b(all\s+subjects|every\s+subject|across\s+subjects)\b/i.test(lower)) return null;
+
+  const matched = new Set<string>();
+  if (/\b(physics|phys|phy)\b/i.test(lower)) matched.add('phys');
+  if (/\b(chemistry|chem)\b/i.test(lower)) matched.add('chem');
+  if (/\b(mathematics|maths|math)\b/i.test(lower)) matched.add('math');
+  if (/\b(biology|bio)\b/i.test(lower)) matched.add('bio');
+
+  // Detect any custom subject keys present in logs
+  for (const l of logs) {
+    const sub = (l.subject || '').trim().toLowerCase();
+    if (sub && sub.length >= 3 && !['phys', 'chem', 'math', 'bio'].includes(sub)) {
+      const escaped = sub.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`\\b${escaped}\\b`, 'i').test(lower)) {
+        matched.add(sub);
+      }
+    }
+  }
+
+  return matched.size > 0 && matched.size <= 2 ? Array.from(matched) : null;
+}
+
+function parseChatTopicFilter(text: string, logs: LogItem[] = []): string[] | null {
+  const lower = text.toLowerCase();
+  if (/\b(all\s+chapters|all\s+topics|every\s+chapter|every\s+topic)\b/i.test(lower)) return null;
+
+  const matched = new Set<string>();
+  for (const l of logs) {
+    const chap = (l.chapter || '').trim().toLowerCase();
+    const top = (l.topic || '').trim().toLowerCase();
+    if (chap.length >= 4 && lower.includes(chap)) matched.add(chap);
+    if (top.length >= 4 && lower.includes(top)) matched.add(top);
+  }
+  return matched.size > 0 && matched.size <= 5 ? Array.from(matched) : null;
+}
+
+/**
+ * Selects the minimum context tier AND exact data filters (date window, subject, chapter/topic)
+ * needed for the user's message:
+ * - 'minimal': Greetings, acknowledgments, or pure general concept Q&A (0 study logs sent).
+ * - 'overview': Simple planning/logging commands without history lookup (today's plan + due revisions only).
+ * - 'filtered': Queries mentioning a specific time window (e.g. "week", "yesterday", "this month"),
+ *               subject, or chapter/topic -> sends ONLY matching study logs.
+ * - 'full': All-time / complete history / broad analytics queries with no narrow scope.
+ */
+export function selectChatContextFilter(
+  userMsg: string,
+  recentMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [],
+  logs: LogItem[] = [],
+  todayStr: string = getLocalDateString(0)
+): ChatContextFilter {
+  const trimmed = userMsg.trim();
+  if (!trimmed) {
+    return { mode: 'minimal', dateRange: null, subjects: null, topicKeywords: null };
+  }
+
+  // 1. Pure greetings / thanks / quick acknowledgments -> always minimal (0 study logs)
+  if (
+    /^(hi+|hello+|hey+|yo+|hola|namaste|sup|good\s+(morning|afternoon|evening|night)|how\s+are\s+you|what'?s\s+up|thanks|thank\s+you|thx|ok(ay)?|cool|nice|great|awesome|got\s+it|sure|bye|goodbye)[!.,?\s]*$/i.test(
+      trimmed
+    )
+  ) {
+    return { mode: 'minimal', dateRange: null, subjects: null, topicKeywords: null };
+  }
+
+  const hasPersonalOrWorkspaceRef =
+    /\b(my|me|i|i've|i'm|did\s+i|have\s+i|was\s+i|am\s+i|logged|log\s|plan\s|planned|schedule|scheduled|task|tasks|session|sessions|history|record|records|tracker|revision\s+queue|overdue|due\s+today|streak|mcq|mcqs|retention|focus|accuracy|progress|stats|statistics|report|summary|summarize|analyse|analyze|weak|strong|missed|yesterday|last\s+week|this\s+week|this\s+month|last\s+month|week|weekly|month|monthly|all[\s-]time|how\s+many|how\s+much|how\s+long|when\s+did|today's|today)\b/i.test(
+      trimmed
+    );
+
+  // 2. Pure academic/concept question with no personal/workspace reference -> minimal
+  const isPureConceptQuery =
+    /^(explain|define|what\s+is|what\s+are|why\s+does|why\s+do|how\s+does|how\s+do|derive|formula\s+for|difference\s+between|diagram\s+of|draw\s+a\s+diagram|compare|solve)\b/i.test(
+      trimmed
+    );
+  if (isPureConceptQuery && !hasPersonalOrWorkspaceRef) {
+    return { mode: 'minimal', dateRange: null, subjects: null, topicKeywords: null };
+  }
+
+  const dateRange = parseChatDateRangeFilter(trimmed, todayStr);
+  const subjects = parseChatSubjectFilter(trimmed, logs);
+  const topicKeywords = parseChatTopicFilter(trimmed, logs);
+  const mentionsRevision = /\b(revise|revision|revisions|due|overdue|spaced|interval|stage|queue)\b/i.test(trimmed);
+
+  // Check if message is strictly a write/planning command (e.g. "add 45m physics optics today")
+  const isPureCommand =
+    /^(add|create|plan|schedule|log|record|put|set)\b/i.test(trimmed) &&
+    !/\b(summary|summarize|report|how\s+many|how\s+much|how\s+long|show|list|what\s+did|did\s+i|have\s+i|analyze|analyse|stats|history|progress|weak|strong)\b/i.test(
+      trimmed
+    );
+  if (isPureCommand) {
+    return {
+      mode: 'overview',
+      dateRange: null,
+      subjects,
+      topicKeywords: null,
+      includeRevisionQueue: mentionsRevision
+    };
+  }
+
+  const wantsHistoryOrData =
+    /\b(history|logged|logs|past|previous|last\s+time|when\s+did|have\s+i|did\s+i|how\s+many|how\s+much|how\s+long|total|all[\s-]time|ever|since|before|between|yesterday|week|weekly|month|monthly|year|mcq|mcqs|question|questions|retention|focus|accuracy|error|errors|mistake|mistakes|weak|strong|struggl|summary|summarize|analyse|analyze|report|stats|statistics|progress|streak|compare|trend|timeline|chapter|chapters|topic|topics|studied|revised|practiced|exercise|missed|show\s+me|what\s+did)\b/i.test(
+      trimmed
+    );
+
+  // 3. Explicit narrow filter (date window like "week"/"this week"/"yesterday"/"this month", subject, or chapter/topic)
+  if ((dateRange || topicKeywords || (subjects && hasPersonalOrWorkspaceRef)) && (wantsHistoryOrData || Boolean(dateRange) || Boolean(topicKeywords))) {
+    // If the user only said "today" for planning/tasks without data/history cues, use overview
+    if (
+      dateRange &&
+      dateRange.startDate === todayStr &&
+      dateRange.endDate === todayStr &&
+      !wantsHistoryOrData &&
+      !topicKeywords
+    ) {
+      return {
+        mode: 'overview',
+        dateRange: null,
+        subjects,
+        topicKeywords: null,
+        includeRevisionQueue: true
+      };
+    }
+
+    return {
+      mode: 'filtered',
+      dateRange,
+      subjects,
+      topicKeywords,
+      includeRevisionQueue: mentionsRevision || Boolean(topicKeywords)
+    };
+  }
+
+  // 4. Explicit broad history/analytics query with no narrow filter -> full history
+  if (wantsHistoryOrData) {
+    return {
+      mode: 'full',
+      dateRange: null,
+      subjects: null,
+      topicKeywords: null,
+      includeRevisionQueue: true
+    };
+  }
+
+  // 5. Short follow-up inheriting previous turn's filter (e.g. "And chemistry?", "What about last week?")
+  const isShortFollowUp =
+    trimmed.length <= 65 &&
+    /^(and|what\s+about|how\s+about|same\s+for|also|more\s+on|now\s+for)\b/i.test(trimmed);
+  if (isShortFollowUp && recentMessages.length > 0) {
+    const lastUserMsg = [...recentMessages].reverse().find(m => m.role === 'user');
+    if (lastUserMsg) {
+      const prevFilter = selectChatContextFilter(lastUserMsg.content, [], logs, todayStr);
+      if (prevFilter.mode === 'filtered' || prevFilter.mode === 'full') {
+        const mergedDate = dateRange ?? prevFilter.dateRange;
+        const mergedSubjects = subjects ?? prevFilter.subjects;
+        const mergedTopics = topicKeywords ?? prevFilter.topicKeywords;
+        const nextMode: ChatContextMode =
+          mergedDate || mergedSubjects || mergedTopics ? 'filtered' : 'full';
+        return {
+          mode: nextMode,
+          dateRange: mergedDate,
+          subjects: mergedSubjects,
+          topicKeywords: mergedTopics,
+          includeRevisionQueue: prevFilter.includeRevisionQueue || mentionsRevision
+        };
+      }
+    }
+  }
+
+  // 6. Other workspace/planning mentions -> compact overview
+  if (hasPersonalOrWorkspaceRef || mentionsRevision) {
+    return {
+      mode: 'overview',
+      dateRange: null,
+      subjects,
+      topicKeywords: null,
+      includeRevisionQueue: true
+    };
+  }
+
+  return { mode: 'minimal', dateRange: null, subjects: null, topicKeywords: null };
+}
+
+export function selectChatContextMode(
+  userMsg: string,
+  recentMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [],
+  logs: LogItem[] = []
+): ChatContextMode {
+  return selectChatContextFilter(userMsg, recentMessages, logs).mode;
+}
+
+/**
+ * Compact overview context (~1-2 KB) for planning/logging/today queries without full session timeline.
+ */
+export function buildWorkspaceOverviewContext(
+  logs: LogItem[],
+  plan: PlanItem[],
+  todayStr: string
+): string {
+  const deduped = deduplicateLogs(logs || []);
+  const policy = getIntervalSettings();
+  const daysUntilExam = getDaysUntilExam(policy.targetExamDate, todayStr);
+
+  const planLines = (plan || []).map(
+    p => `- [${p.subject.toUpperCase()}] ${p.topic} (${p.sessionType}, ${p.targetMins}m, ${p.status})`
+  );
+  const revGroups = buildRevisionTopicGroups(deduped, plan, todayStr).slice(0, 15);
+  const dueRevLines = revGroups.map(
+    g => `- [${g.urgency}] [${g.subject.toUpperCase()}] ${g.topic} (S${g.stageIndex + 1}/${g.totalStages}, due:${g.nextReviewDate})`
+  );
+
+  return `Active Exam Policy: Target=${policy.targetExamDate} (${daysUntilExam}d left) | ${policy.stages.length} stages [${policy.stages.join(',')}]
+Today's Plan (${todayStr}):
+${planLines.length > 0 ? planLines.join('\n') : 'None'}
+
+Top Due Revisions (Study & Revise only; Exercise excluded):
+${dueRevLines.length > 0 ? dueRevLines.join('\n') : 'None'}`;
+}
+
+function getLogDateKey(l: LogItem, fallbackDateStr: string): string {
+  if (l.dateKey && /^\d{4}-\d{2}-\d{2}$/.test(l.dateKey)) return l.dateKey;
+  if (l.timestamp) return getLocalDateString(0, new Date(l.timestamp));
+  return fallbackDateStr;
+}
+
+/**
+ * Builds a filtered or complete session context snapshot.
+ * When `filter` has a dateRange (e.g. "Last 7 days"), subject(s), or chapter/topic keywords,
+ * ONLY logs matching those criteria are serialized and transmitted to Gemini.
+ */
+export function buildFilteredSessionContext(
+  logs: LogItem[],
+  plan: PlanItem[],
+  todayStr: string,
+  filter: ChatContextFilter
+): string {
+  const allDeduped = deduplicateLogs(logs || []).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  const policy = getIntervalSettings();
+  const daysUntilExam = getDaysUntilExam(policy.targetExamDate, todayStr);
+
+  // Apply exact date, subject, and chapter/topic filters BEFORE building any summary or timeline
+  const matchedLogs = allDeduped.filter(l => {
+    if (filter.dateRange) {
+      const dk = getLogDateKey(l, todayStr);
+      if (dk < filter.dateRange.startDate || dk > filter.dateRange.endDate) return false;
+    }
+    if (filter.subjects && filter.subjects.length > 0) {
+      const sub = (l.subject || '').trim().toLowerCase();
+      if (!filter.subjects.includes(sub)) return false;
+    }
+    if (filter.topicKeywords && filter.topicKeywords.length > 0) {
+      const chap = (l.chapter || '').trim().toLowerCase();
+      const top = (l.topic || '').trim().toLowerCase();
+      const matchesTopic = filter.topicKeywords.some(
+        kw => chap.includes(kw) || top.includes(kw) || kw.includes(chap) && chap.length >= 4
+      );
+      if (!matchesTopic) return false;
+    }
+    return true;
+  });
+
+  const activeLogs = matchedLogs.filter(l => !l.isMissed);
+
+  let totalMins = 0;
+  let totalQuestions = 0;
+  let totalErrors = 0;
+  let retentionSum = 0;
+  let retentionCount = 0;
+
+  const subjectMap = new Map<
+    string,
+    { sessions: number; mins: number; questions: number; errors: number; rSum: number; rCount: number }
+  >();
+  const chapterMap = new Map<
+    string,
+    {
+      subject: string;
+      topic: string;
+      chapter?: string;
+      sessions: number;
+      modes: Set<string>;
+      mins: number;
+      questions: number;
+      errors: number;
+      rSum: number;
+      rCount: number;
+      lastDate: string;
+      nextReviewDate?: string;
+    }
+  >();
+
+  for (const l of activeLogs) {
+    const mins = getTotalStudyTime(l);
+    const qs =
+      (l.mcqCount || 0) + (l.vsaCount || 0) + (l.saCount || 0) + (l.laCount || 0) ||
+      (l.questionsAttempted || 0);
+    const errs = l.errors || 0;
+    const isEx = l.sessionType === 'Exercise';
+    const rScore = !isEx && typeof l.retentionScore === 'number' && l.retentionScore > 0 ? l.retentionScore : undefined;
+    const dateKey = getLogDateKey(l, todayStr);
+
+    totalMins += mins;
+    totalQuestions += qs;
+    totalErrors += errs;
+    if (rScore !== undefined) {
+      retentionSum += rScore;
+      retentionCount += 1;
+    }
+
+    const subKey = (l.subject || 'other').toLowerCase();
+    const subStats = subjectMap.get(subKey) || {
+      sessions: 0,
+      mins: 0,
+      questions: 0,
+      errors: 0,
+      rSum: 0,
+      rCount: 0
+    };
+    subStats.sessions += 1;
+    subStats.mins += mins;
+    subStats.questions += qs;
+    subStats.errors += errs;
+    if (rScore !== undefined) {
+      subStats.rSum += rScore;
+      subStats.rCount += 1;
+    }
+    subjectMap.set(subKey, subStats);
+
+    const cleanTopic = (l.topic || l.chapter || 'General').trim();
+    const cleanChap = (l.chapter || '').trim();
+    const cKey = `${subKey}::${cleanTopic.toLowerCase()}`;
+    const existingChap = chapterMap.get(cKey);
+    if (!existingChap) {
+      chapterMap.set(cKey, {
+        subject: subKey.toUpperCase(),
+        topic: cleanTopic,
+        chapter: cleanChap && cleanChap.toLowerCase() !== cleanTopic.toLowerCase() ? cleanChap : undefined,
+        sessions: 1,
+        modes: new Set([l.sessionType || 'Study']),
+        mins,
+        questions: qs,
+        errors: errs,
+        rSum: rScore ?? 0,
+        rCount: rScore !== undefined ? 1 : 0,
+        lastDate: dateKey,
+        nextReviewDate: !isEx ? l.nextReviewDate : undefined
+      });
+    } else {
+      existingChap.sessions += 1;
+      existingChap.modes.add(l.sessionType || 'Study');
+      existingChap.mins += mins;
+      existingChap.questions += qs;
+      existingChap.errors += errs;
+      if (rScore !== undefined) {
+        existingChap.rSum += rScore;
+        existingChap.rCount += 1;
+      }
+      if (dateKey > existingChap.lastDate) existingChap.lastDate = dateKey;
+      if (!existingChap.nextReviewDate && !isEx && l.nextReviewDate) {
+        existingChap.nextReviewDate = l.nextReviewDate;
+      }
+    }
+  }
+
+  const subjectLines = Array.from(subjectMap.entries()).map(([sub, s]) => {
+    const avgR = s.rCount > 0 ? ` | avgR:${(s.rSum / s.rCount).toFixed(1)}/10` : '';
+    return `- ${sub.toUpperCase()}: ${s.sessions} sessions, ${s.mins}m, ${s.questions} Qs (${s.errors} err)${avgR}`;
+  });
+
+  const chapterLines = Array.from(chapterMap.values())
+    .sort((a, b) => b.lastDate.localeCompare(a.lastDate))
+    .map(c => {
+      const chapLabel = c.chapter ? ` (${c.chapter})` : '';
+      const avgR = c.rCount > 0 ? ` avgR:${(c.rSum / c.rCount).toFixed(1)}/10` : '';
+      const due = c.nextReviewDate ? ` due:${c.nextReviewDate}` : '';
+      return `- [${c.subject}] ${c.topic}${chapLabel}: ${c.sessions}x [${Array.from(c.modes).join('/')}], ${c.mins}m, ${c.questions}Q/${c.errors}E${avgR}, last:${c.lastDate}${due}`;
+    });
+
+  const includeNotes = matchedLogs.length <= 250;
+  const timelineLines = matchedLogs.map(l => {
+    const dateKey = getLogDateKey(l, todayStr);
+    const sub = (l.subject || 'other').toUpperCase();
+    const mode = l.sessionType || 'Study';
+    const title = (l.topic || l.chapter || 'General').trim();
+    const chap = l.chapter && l.chapter.trim().toLowerCase() !== title.toLowerCase() ? ` (${l.chapter.trim()})` : '';
+    if (l.isMissed) {
+      return `${dateKey}|${sub}|${mode}|${title}${chap}|MISSED`;
+    }
+    const mins = getTotalStudyTime(l);
+    const qs =
+      (l.mcqCount || 0) + (l.vsaCount || 0) + (l.saCount || 0) + (l.laCount || 0) ||
+      (l.questionsAttempted || 0);
+    const errs = l.errors || 0;
+    const parts = [dateKey, sub, mode, `${title}${chap}`, `${mins}m`];
+    if (qs > 0 || errs > 0) parts.push(`${qs}Q/${errs}E`);
+    if (mode !== 'Exercise' && l.retentionScore) parts.push(`R:${l.retentionScore}/10`);
+    if (l.startPage && l.endPage) parts.push(`p.${l.startPage}-${l.endPage}`);
+    if (includeNotes && l.notes && l.notes.trim()) parts.push(`"${l.notes.trim().slice(0, 48)}"`);
+    if (includeNotes && l.frictionAnalysis && l.frictionAnalysis.trim()) {
+      parts.push(`errNote:"${l.frictionAnalysis.trim().slice(0, 48)}"`);
+    }
+    return parts.join('|');
+  });
+
+  const scopeParts: string[] = [];
+  if (filter.dateRange) {
+    scopeParts.push(`Date=${filter.dateRange.label} (${filter.dateRange.startDate}..${filter.dateRange.endDate})`);
+  } else {
+    scopeParts.push('Date=All-Time');
+  }
+  if (filter.subjects && filter.subjects.length > 0) {
+    scopeParts.push(`Subjects=${filter.subjects.map(s => s.toUpperCase()).join(',')}`);
+  }
+  if (filter.topicKeywords && filter.topicKeywords.length > 0) {
+    scopeParts.push(`Topics=${filter.topicKeywords.join(', ')}`);
+  }
+
+  const sections: string[] = [
+    `Data Scope: ${scopeParts.join(' | ')} (${matchedLogs.length} matching sessions out of ${allDeduped.length} total logged)`,
+    `Active Policy: Exam=${policy.targetExamDate} (${daysUntilExam}d left) | ${policy.stages.length} Stages=[${policy.stages.join(',')}] | Mastery>=${policy.masteryRetentionThreshold} (+${policy.masteryStageSkip} stages, ${policy.highRetentionMultiplier}x) | Advance>=${policy.advanceRetentionThreshold} | Hold>=${policy.holdRetentionThreshold} | Fragile<=${policy.fragileRetentionThreshold} (reset S${policy.lowRetentionResetStage + 1}, weak drop -${policy.weakRetentionDropStages}) | FinalStretch=${policy.preExamCompressionDays}d (max ${policy.preExamMaxInterval}d)`
+  ];
+
+  if (!filter.dateRange || filter.dateRange.endDate >= todayStr) {
+    const planLines = (plan || []).map(
+      p => `- [${p.subject.toUpperCase()}] ${p.topic} (${p.sessionType}, ${p.targetMins}m, ${p.status})`
+    );
+    sections.push(`Today's Plan (${todayStr}):\n${planLines.length > 0 ? planLines.join('\n') : 'None'}`);
+  }
+
+  sections.push(
+    `Scope Summary (${activeLogs.length} active, ${matchedLogs.length} total in scope):\n- Time: ${totalMins}m (${(totalMins / 60).toFixed(1)}h) | Qs: ${totalQuestions} (${totalErrors} err) | AvgR: ${retentionCount > 0 ? `${(retentionSum / retentionCount).toFixed(1)}/10` : 'N/A'}\n${subjectLines.length > 0 ? subjectLines.join('\n') : 'No sessions logged in this scope.'}`
+  );
+
+  if (filter.includeRevisionQueue !== false) {
+    const revGroups = buildRevisionTopicGroups(allDeduped, plan, todayStr).filter(g => {
+      if (filter.subjects && filter.subjects.length > 0 && !filter.subjects.includes(g.subject.toLowerCase())) {
+        return false;
+      }
+      if (filter.topicKeywords && filter.topicKeywords.length > 0) {
+        const t = g.topic.toLowerCase();
+        const c = (g.chapter || '').toLowerCase();
+        if (!filter.topicKeywords.some(kw => t.includes(kw) || c.includes(kw))) return false;
+      }
+      return true;
+    });
+    const dueRevLines = revGroups.slice(0, 25).map(
+      g => `- [${g.urgency}] [${g.subject.toUpperCase()}] ${g.topic} (S${g.stageIndex + 1}/${g.totalStages}, +${g.intervalDays}d, due:${g.nextReviewDate})`
+    );
+    sections.push(
+      `Revision Queue (Study & Revise only; Exercise excluded):\n${dueRevLines.length > 0 ? dueRevLines.join('\n') : 'None'}`
+    );
+  }
+
+  if (chapterLines.length > 0) {
+    sections.push(`Chapters in Scope (${chapterLines.length}):\n${chapterLines.join('\n')}`);
+  }
+
+  sections.push(
+    `Sessions in Scope (${timelineLines.length} sessions, newest first):\n${timelineLines.length > 0 ? timelineLines.join('\n') : 'None'}`
+  );
+
+  return sections.join('\n\n');
+}
+
+/**
+ * Full all-time session history context wrapper.
+ */
+export function buildCompleteSessionHistoryContext(
+  logs: LogItem[],
+  plan: PlanItem[],
+  todayStr: string
+): string {
+  return buildFilteredSessionContext(logs, plan, todayStr, {
+    mode: 'full',
+    dateRange: null,
+    subjects: null,
+    topicKeywords: null,
+    includeRevisionQueue: true
+  });
+}
 
 /**
  * Queries the user's active Firestore data (plans, logs, and revisionQueue)
@@ -58,13 +807,30 @@ export async function getWorkspaceContext(uid: string, todayStr: string): Promis
     const plansSnap = await getDocs(
       query(collection(db, `users/${uid}/plans`), where('date', '==', todayStr))
     );
-    plans = plansSnap.docs.map(d => d.data());
+    plans = plansSnap.docs.map(d => {
+      const p = d.data() as any;
+      return {
+        subject: p.subject,
+        chapter: p.chapter,
+        topic: p.topic,
+        sessionType: p.sessionType,
+        targetMins: p.targetMins,
+        status: p.status
+      };
+    });
     if (plans.length === 0) {
       const todayPlanDoc = await getDoc(doc(db, 'users', uid, 'plans', todayStr));
       if (todayPlanDoc.exists()) {
         const docData = todayPlanDoc.data();
         if (docData && Array.isArray(docData.items)) {
-          plans = docData.items;
+          plans = docData.items.map((p: any) => ({
+            subject: p.subject,
+            chapter: p.chapter,
+            topic: p.topic,
+            sessionType: p.sessionType,
+            targetMins: p.targetMins,
+            status: p.status
+          }));
         }
       }
     }
@@ -72,16 +838,36 @@ export async function getWorkspaceContext(uid: string, todayStr: string): Promis
 
   try {
     const logsSnap = await getDocs(
-      query(collection(db, `users/${uid}/logs`), orderBy('timestamp', 'desc'), limitQuery(15))
+      query(collection(db, `users/${uid}/logs`), orderBy('timestamp', 'desc'), limitQuery(500))
     );
-    recentLogs = logsSnap.docs.map(d => d.data());
+    recentLogs = logsSnap.docs.map(d => {
+      const l = d.data() as any;
+      return {
+        date: l.date,
+        subject: l.subject,
+        chapter: l.chapter,
+        topic: l.topic,
+        sessionType: l.sessionType,
+        activeMins: l.activeMins,
+        retentionScore: l.retentionScore
+      };
+    });
   } catch {}
 
   try {
     const revSnap = await getDocs(
       query(collection(db, `users/${uid}/revisionQueue`), where('dueDate', '<=', todayStr))
     );
-    dueRevisions = revSnap.docs.map(d => d.data());
+    dueRevisions = revSnap.docs.slice(0, 25).map(d => {
+      const r = d.data() as any;
+      return {
+        subject: r.subject,
+        chapter: r.chapter,
+        topic: r.topic,
+        dueDate: r.dueDate,
+        stageIndex: r.stageIndex
+      };
+    });
   } catch {}
 
   return JSON.stringify({

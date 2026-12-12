@@ -7,11 +7,18 @@ import {
   getLocalDateString,
   getFocusScore,
   getTotalStudyTime,
-  calculateNextReviewDate,
   normalizeLogRecord
 } from '../types';
-import { saveStudyLog, saveDailyPlan } from './dbService';
-import { calculateNextReview } from './revisionService';
+import { saveStudyLog, saveDailyPlan, cleanUndefined } from './dbService';
+import {
+  buildTopicHistories,
+  calculateAdaptiveInterval,
+  generateTopicKey,
+  SPACED_REPETITION_CONFIG
+} from './revisionService';
+import { getIntervalSettings } from './settingsService';
+import { normalizeChapterKey, normalizeChapterText } from '../lib/revision/policy';
+import { auth, db, doc, setDoc } from '../firebase';
 
 export interface TrackerMetrics {
   totalStudyMinutes: number;
@@ -191,17 +198,66 @@ export function filterPlans(
 }
 
 /**
- * Completes an in-place session: creates a normalized LogItem and marks matching PlanItem completed.
+ * Completes an in-place session:
+ * - Strictly normalizes chapter/topic names (`trim()`, case-insensitive match against parent logs)
+ *   so revision sessions always update the parent chapter's stage, dueDate, and history without duplicates.
+ * - Executes the active exam-date dynamic spaced repetition policy for Study and Revise sessions.
+ * - Excludes Exercise sessions from subsequent revision scheduling and revisionQueue.
  */
 export async function completeInPlaceSession(
   input: InPlaceSessionInput,
-  currentPlan: PlanItem[]
+  currentPlan: PlanItem[],
+  existingLogs: LogItem[] = []
 ): Promise<{ newLog: LogItem; updatedPlan: PlanItem[] }> {
   const totalQs =
     (input.mcqCount || 0) +
     (input.vsaCount || 0) +
     (input.saCount || 0) +
     (input.laCount || 0);
+
+  let cleanTopic = normalizeChapterText(input.topic);
+  let cleanChapter = normalizeChapterText(input.chapter);
+  if (!cleanTopic && cleanChapter) cleanTopic = cleanChapter;
+  if (!cleanChapter && cleanTopic) cleanChapter = cleanTopic;
+  if (!cleanTopic && !cleanChapter) {
+    throw new Error('Topic or chapter name is required.');
+  }
+
+  const isExercise = input.sessionType === 'Exercise';
+  const policy = getIntervalSettings();
+  let matchedParent = undefined;
+
+  if (!isExercise) {
+    const histories = buildTopicHistories(existingLogs, policy);
+    const candidateKey = generateTopicKey(input.subject, cleanTopic, cleanChapter);
+    matchedParent = candidateKey ? histories.get(candidateKey) : undefined;
+
+    // Fallback case-insensitive chapter/topic lookup so logging a revision always links to parent chapter
+    if (!matchedParent) {
+      const subKey = normalizeChapterKey(input.subject);
+      const chapKey = normalizeChapterKey(cleanChapter);
+      const topKey = normalizeChapterKey(cleanTopic);
+
+      for (const summary of histories.values()) {
+        if (normalizeChapterKey(summary.subject) !== subKey) continue;
+        const sumTopic = normalizeChapterKey(summary.topicName);
+        const sumChap = normalizeChapterKey(summary.subTopicName);
+        if (
+          (topKey && (sumTopic === topKey || sumChap === topKey)) ||
+          (chapKey && (sumChap === chapKey || sumTopic === chapKey))
+        ) {
+          matchedParent = summary;
+          break;
+        }
+      }
+    }
+
+    // Adopt canonical parent casing so history stays strictly grouped under one chapter entry
+    if (matchedParent) {
+      cleanTopic = normalizeChapterText(matchedParent.topicName) || cleanTopic;
+      cleanChapter = normalizeChapterText(matchedParent.subTopicName) || cleanChapter;
+    }
+  }
 
   const draftLog: LogItem = {
     id: nanoid(),
@@ -210,8 +266,8 @@ export async function completeInPlaceSession(
     planId: input.planId,
     plannedSessionId: input.planId,
     subject: input.subject,
-    topic: input.topic.trim(),
-    chapter: input.chapter?.trim() || undefined,
+    topic: cleanTopic,
+    chapter: cleanChapter,
     sessionType: input.sessionType,
     activeMins: input.activeMins,
     distractionMins: input.distractionMins || 0,
@@ -226,27 +282,70 @@ export async function completeInPlaceSession(
     laCount: input.laCount || undefined,
     questionsAttempted: totalQs > 0 ? totalQs : undefined,
     errors: input.errors || 0,
-    retentionScore: input.retentionScore,
+    retentionScore: isExercise ? undefined : input.retentionScore,
     notes: input.notes || '',
     frictionAnalysis: input.frictionAnalysis || '',
     scratchpadImage: input.scratchpadImage,
     synced: false
   };
 
-  const scaledReview = calculateNextReview(
-    input.sessionType === 'Revise' ? 1 : 0,
-    input.retentionScore,
-    undefined,
-    input.dateStr
-  );
-  const nextReviewDate = scaledReview.dueDate || calculateNextReviewDate(draftLog);
+  let adaptiveStageIndex: number | undefined;
+  let adaptiveIntervalDays: number | undefined;
+  let adaptiveDueDate: string | undefined;
+
+  if (!isExercise) {
+    const parentHistory = matchedParent
+      ? matchedParent.history.filter(l => !input.planId || (l.plannedSessionId || l.planId) !== input.planId)
+      : [];
+    const replayMap = buildTopicHistories([...parentHistory, draftLog], policy);
+    const replaySummary =
+      (matchedParent ? replayMap.get(matchedParent.topicKey) : undefined) ||
+      replayMap.get(generateTopicKey(input.subject, cleanTopic, cleanChapter)) ||
+      Array.from(replayMap.values())[0];
+
+    if (replaySummary) {
+      const adaptive = calculateAdaptiveInterval(replaySummary, SPACED_REPETITION_CONFIG, policy);
+      adaptiveStageIndex = adaptive.stageIndex;
+      adaptiveIntervalDays = adaptive.intervalDays;
+      adaptiveDueDate = adaptive.dueDate;
+    }
+  }
+
   const newLog: LogItem = normalizeLogRecord({
     ...draftLog,
-    nextReviewDate
+    revisionStage: adaptiveStageIndex,
+    nextReviewDate: adaptiveDueDate
   });
 
   // Save log silently in the background
   await saveStudyLog(newLog);
+
+  // Sync updated stage and dueDate to parent chapter's revisionQueue document ONLY for Study/Revise
+  const uid = auth.currentUser?.uid;
+  const canonicalKey = !isExercise
+    ? (matchedParent?.topicKey || generateTopicKey(newLog.subject, newLog.topic, newLog.chapter))
+    : '';
+  if (!isExercise && uid && canonicalKey && adaptiveDueDate !== undefined && adaptiveStageIndex !== undefined) {
+    const safeQueueId = canonicalKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+    if (safeQueueId) {
+      setDoc(
+        doc(db, 'users', uid, 'revisionQueue', safeQueueId),
+        cleanUndefined({
+          id: safeQueueId,
+          topicKey: canonicalKey,
+          subject: newLog.subject,
+          chapter: newLog.chapter || newLog.topic,
+          topic: newLog.topic,
+          stageIndex: adaptiveStageIndex,
+          intervalDays: adaptiveIntervalDays,
+          lastRetentionScore: input.retentionScore,
+          dueDate: adaptiveDueDate,
+          updatedAt: Date.now()
+        }),
+        { merge: true }
+      ).catch(() => {});
+    }
+  }
 
   // Update plan item status if linked
   let updatedPlan = currentPlan;

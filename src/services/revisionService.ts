@@ -11,6 +11,7 @@ import {
 } from '../lib/revision/revisionEngine';
 import { deleteStudyLog, saveDailyPlan, saveStudyLog, cleanUndefined } from './dbService';
 import { getIntervalSettings, IntervalSettings } from './settingsService';
+import { computeDynamicNextReview, normalizeChapterKey, normalizeChapterText } from '../lib/revision/policy';
 import { db, auth, doc, deleteDoc, getDoc, writeBatch } from '../firebase';
 
 export {
@@ -61,37 +62,24 @@ export function getTomorrowDateString(todayStr: string): string {
 }
 
 /**
- * Settings-Configured Retention-Scaled Interval Engine
+ * Exam-Date-Aware Dynamic Spaced Repetition Interval Engine
+ * Reads the active Firestore policy (variable stages, highRetentionMultiplier,
+ * lowRetentionResetStage, preExamCompressionDays, preExamMaxInterval, targetExamDate).
  */
 export function calculateNextReview(
   currentCycleIndex: number,
   retentionScore: number, // 1 to 10
   settings: IntervalSettings = getIntervalSettings(),
   todayStr: string = getLocalDateString(0)
-): { nextIntervalDays: number; nextCycleIndex: number; dueDate: string } {
-  const cycles = settings.cycles?.length ? settings.cycles : [1, 3, 7, 14, 30, 60];
-  const safeIndex = Math.min(Math.max(0, currentCycleIndex), cycles.length - 1);
-  const baseInterval = cycles[safeIndex];
-
-  let nextIntervalDays = baseInterval;
-  let nextCycleIndex = safeIndex;
-
-  if (retentionScore >= 9) {
-    // Strong mastery: advance to next cycle and apply full configured interval
-    nextCycleIndex = Math.min(safeIndex + 1, cycles.length - 1);
-    nextIntervalDays = cycles[nextCycleIndex];
-  } else if (retentionScore >= 6) {
-    // Moderate recall: advance cycle, scale interval by 0.75x (minimum 1 day)
-    nextCycleIndex = Math.min(safeIndex + 1, cycles.length - 1);
-    nextIntervalDays = Math.max(1, Math.round(cycles[nextCycleIndex] * 0.75));
-  } else {
-    // Weak recall (< 6): reinforce tomorrow or in 2 days without advancing cycle
-    nextIntervalDays = retentionScore <= 3 ? 1 : 2;
-    nextCycleIndex = Math.max(0, safeIndex - 1);
-  }
-
-  const dueDate = addDaysToDateString(todayStr, nextIntervalDays);
-  return { nextIntervalDays, nextCycleIndex, dueDate };
+): {
+  nextIntervalDays: number;
+  nextCycleIndex: number;
+  nextStageIndex: number;
+  dueDate: string;
+  daysUntilExam: number;
+  isCompressed: boolean;
+} {
+  return computeDynamicNextReview(currentCycleIndex, retentionScore, settings, todayStr);
 }
 
 export function formatDateDDMMYYYY(timestampOrDate?: number | string): string {
@@ -486,6 +474,10 @@ export interface RevisionTopicGroup {
   urgency: 'Overdue' | 'Due Today' | 'Upcoming';
   nextReviewDate: string;
   intervalDays: number;
+  stageIndex: number;
+  totalStages: number;
+  isCompressed?: boolean;
+  daysUntilExam?: number;
   streak: number;
   totalStudyMins: number;
   totalPracticeMins: number;
@@ -502,33 +494,24 @@ export function buildRevisionTopicGroups(
   currentPlan: PlanItem[],
   todayDateStr: string
 ): RevisionTopicGroup[] {
-  // Deduplicate logs by id and planId so planned sessions flagged for revision never double-count
-  const deduped = deduplicateLogs(logs).filter(l => l && !l.isMissed);
-  const histories = buildTopicHistories(deduped);
+  // Deduplicate logs by id and planId, exclude Exercise sessions, and drop nameless entries
+  const deduped = deduplicateLogs(logs).filter(
+    l =>
+      l &&
+      !l.isMissed &&
+      l.sessionType !== 'Exercise' &&
+      (normalizeChapterText(l.topic) || normalizeChapterText(l.chapter))
+  );
   const intervalSettings = getIntervalSettings();
+  const histories = buildTopicHistories(deduped, intervalSettings);
   const groups: RevisionTopicGroup[] = [];
 
   histories.forEach((summary, key) => {
     const latestSession = summary.history[summary.history.length - 1];
-    const lastDateStr = latestSession?.timestamp
-      ? getLocalDateString(0, new Date(latestSession.timestamp))
-      : todayDateStr;
+    const adaptive = calculateAdaptiveInterval(summary, SPACED_REPETITION_CONFIG, intervalSettings);
 
-    const currentCycleIndex = Math.max(0, summary.history.length - 1);
-    const latestRet =
-      latestSession?.retentionScore ||
-      summary.latestRetentionScore ||
-      summary.averageRetentionScore ||
-      8;
-
-    const scaled = calculateNextReview(
-      currentCycleIndex,
-      latestRet,
-      intervalSettings,
-      lastDateStr
-    );
-
-    const nextReviewDate = latestSession?.nextReviewDate || scaled.dueDate;
+    // Use dynamically computed policy dueDate so exam-date / policy changes take effect immediately
+    const nextReviewDate = adaptive.dueDate;
 
     let urgency: RevisionTopicGroup['urgency'] = 'Upcoming';
     if (nextReviewDate < todayDateStr) {
@@ -565,14 +548,21 @@ export function buildRevisionTopicGroups(
         : undefined;
 
     const topicName =
-      latestSession?.topic || (summary as any).topicDisplay || (summary as any).topic || 'General Topic';
+      normalizeChapterText(summary.topicName) ||
+      normalizeChapterText(latestSession?.topic) ||
+      normalizeChapterText(latestSession?.chapter);
+    if (!topicName) return;
+
+    const rawChap = normalizeChapterText(summary.subTopicName || latestSession?.chapter);
     const chapterName =
-      latestSession?.chapter || (summary as any).chapterDisplay || (summary as any).chapter || undefined;
+      rawChap && normalizeChapterKey(rawChap) !== normalizeChapterKey(topicName)
+        ? rawChap
+        : undefined;
 
     const isQueuedToday = currentPlan.some(
       p =>
-        p.subject.toLowerCase() === summary.subject.toLowerCase() &&
-        p.topic.toLowerCase() === topicName.toLowerCase() &&
+        normalizeChapterKey(p.subject) === normalizeChapterKey(summary.subject) &&
+        normalizeChapterKey(p.topic) === normalizeChapterKey(topicName) &&
         p.status !== 'completed'
     );
 
@@ -588,7 +578,11 @@ export function buildRevisionTopicGroups(
       topic: topicName,
       urgency,
       nextReviewDate,
-      intervalDays: scaled.nextIntervalDays,
+      intervalDays: adaptive.intervalDays,
+      stageIndex: adaptive.stageIndex,
+      totalStages: adaptive.totalStages,
+      isCompressed: adaptive.isCompressed,
+      daysUntilExam: adaptive.daysUntilExam,
       streak: summary.retrievalStreak || summary.history.length,
       totalStudyMins,
       totalPracticeMins,

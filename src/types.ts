@@ -1,3 +1,5 @@
+import { loadLocalRevisionPolicy } from './lib/revision/policy';
+
 export type SubjectKey = string;
 export type SessionMode = 'Study' | 'Revise' | 'Exercise';
 
@@ -55,6 +57,7 @@ export interface LogItem {
   systemRefinementWorks?: boolean; // Evaluated during Sunday Loop
   isMissed?: boolean;
   synced?: boolean;
+  revisionStage?: number; // Current 0-indexed spaced repetition stage
   nextReviewDate?: string; // Calculated SR date
   timestamp?: number;
 }
@@ -79,8 +82,15 @@ export interface UserSettings {
   activeSubjects: SubjectKey[];
   subjectGoals: Record<string, string>;
   subjectPageTotals: Record<string, number>;
-  uiSounds?: boolean; // Total syllabus pages per subject
+  uiSounds?: boolean;
+  soundVolume?: number;
   customWallpaper?: string;
+  wallpaperColor?: string;
+  surfaceMode?: 'dark' | 'light';
+  glassBlur?: number;
+  panelAlpha?: number;
+  bgBrightness?: number;
+  bgGlowEnabled?: boolean;
 }
 
 export interface SubjectConfig {
@@ -221,9 +231,11 @@ export function normalizeLogRecord(log: LogItem): LogItem {
   const dateKey = (log.dateKey && /^\d{4}-\d{2}-\d{2}$/.test(log.dateKey))
     ? log.dateKey
     : getLocalDateString(0, safeDate);
-  const chapterStr = (log.chapter || log.topic || 'General Study').trim();
-  const topicStr = (log.topic || log.chapter || 'General Study').trim();
-  const subjectStr = (log.subject || 'bio').trim();
+  const rawChapter = (log.chapter || '').trim().replace(/\s+/g, ' ');
+  const rawTopic = (log.topic || '').trim().replace(/\s+/g, ' ');
+  const chapterStr = rawChapter || rawTopic || 'General Study';
+  const topicStr = rawTopic || rawChapter || 'General Study';
+  const subjectStr = (log.subject || 'bio').trim().replace(/\s+/g, ' ');
 
   const studyMinutes = Math.max(0, Number(log.studyMinutes ?? log.activeMins ?? 0) || 0);
   const practiceMinutes = Math.max(0, Number(log.practiceMinutes ?? log.practiceMins ?? 0) || 0);
@@ -366,8 +378,13 @@ export function detectDuplicateLogs(logs: LogItem[]): {
 }
 
 export function calculateNextReviewDate(log: LogItem, allLogs?: LogItem[]): string {
+  if (log.sessionType === 'Exercise') {
+    return '';
+  }
+
   const baseDate = log.timestamp ? new Date(log.timestamp) : new Date();
   const logPlanId = log.plannedSessionId || log.planId;
+  const policy = loadLocalRevisionPolicy();
 
   // Deduplicate and combine logs ensuring the current session is not counted twice
   let combined: LogItem[] = [log];
@@ -382,16 +399,16 @@ export function calculateNextReviewDate(log: LogItem, allLogs?: LogItem[]): stri
   }
 
   const deduplicated = deduplicateLogs(combined);
-  const histories = buildTopicHistories(deduplicated);
+  const histories = buildTopicHistories(deduplicated, policy);
   const key = generateTopicKey(log.subject, log.topic, log.chapter);
   const summary = histories.get(key);
 
   if (summary) {
-    const { intervalDays } = calculateAdaptiveInterval(summary);
-    return getLocalDateString(intervalDays, baseDate);
+    const { dueDate } = calculateAdaptiveInterval(summary, SPACED_REPETITION_CONFIG, policy);
+    return dueDate;
   }
 
-  return getLocalDateString(SPACED_REPETITION_CONFIG.initialStudyIntervalDays, baseDate);
+  return getLocalDateString(policy.stages[0] || SPACED_REPETITION_CONFIG.initialStudyIntervalDays, baseDate);
 }
 
 export interface ChatShortcut {

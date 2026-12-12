@@ -1,4 +1,12 @@
-import { LogItem, SubjectKey, getLocalDateString, getTotalStudyTime } from '../types';
+import {
+  LogItem,
+  SubjectKey,
+  SubjectPreference,
+  dynamicSubjects,
+  getSubjectConfig,
+  getLocalDateString,
+  getTotalStudyTime
+} from '../types';
 import { calculateStreakDays } from './trackerService';
 
 export type TimeframeWindow = '7d' | '14d' | '30d' | 'all';
@@ -63,12 +71,58 @@ export interface AnalysisDashboardData {
   peakPaceLabel: string;
 }
 
-const CANONICAL_SUBJECTS: { id: SubjectKey; name: string; color: string }[] = [
-  { id: 'phys', name: 'Physics', color: '#38bdf8' },
-  { id: 'chem', name: 'Chemistry', color: '#f59e0b' },
-  { id: 'math', name: 'Maths', color: '#a855f7' },
-  { id: 'bio', name: 'Biology', color: '#10b981' }
-];
+const LEGACY_SUBJECT_ALIASES: Record<string, string[]> = {
+  phys: ['phys', 'physics', 'phy'],
+  physics: ['phys', 'physics', 'phy'],
+  chem: ['chem', 'chemistry', 'chemistr'],
+  chemistry: ['chem', 'chemistry', 'chemistr'],
+  chemistr: ['chem', 'chemistry', 'chemistr'],
+  math: ['math', 'maths', 'mathematics', 'mathemat'],
+  mathematics: ['math', 'maths', 'mathematics', 'mathemat'],
+  bio: ['bio', 'biology'],
+  biology: ['bio', 'biology']
+};
+
+function resolveCanonicalSubjectId(
+  rawSubject: string | undefined,
+  activeList: { id: string; name: string; color: string }[],
+  extraSubjectsMap: Map<string, { id: string; name: string; color: string }>
+): string {
+  const clean = (rawSubject || '').trim();
+  const lower = clean.toLowerCase();
+
+  if (!lower) {
+    return activeList[0]?.id || 'phys';
+  }
+
+  // 1. Exact ID match
+  const exactId = activeList.find(s => s.id.toLowerCase() === lower);
+  if (exactId) return exactId.id;
+
+  // 2. Exact Name match
+  const exactName = activeList.find(s => s.name.trim().toLowerCase() === lower);
+  if (exactName) return exactName.id;
+
+  // 3. Alias match against configured subjects (e.g., legacy 'bio' log -> custom 'biology' subject)
+  const aliases = LEGACY_SUBJECT_ALIASES[lower];
+  if (aliases) {
+    const aliasMatch = activeList.find(
+      s => aliases.includes(s.id.toLowerCase()) || aliases.includes(s.name.trim().toLowerCase())
+    );
+    if (aliasMatch) return aliasMatch.id;
+  }
+
+  // 4. Preserve historical/unlisted subject if present in logs
+  if (!extraSubjectsMap.has(lower)) {
+    const conf = getSubjectConfig(clean);
+    extraSubjectsMap.set(lower, {
+      id: clean,
+      name: conf.name,
+      color: conf.color
+    });
+  }
+  return extraSubjectsMap.get(lower)!.id;
+}
 
 export function formatHoursMinsShort(mins: number): string {
   const h = Math.floor(mins / 60);
@@ -78,12 +132,22 @@ export function formatHoursMinsShort(mins: number): string {
 }
 
 /**
- * Computes all 4 chart datasets for the Analysis view.
+ * Computes all 4 chart datasets for the Analysis view using the user's configured subjects.
  */
 export function computeAnalysisDashboardData(
   logs: LogItem[],
-  timeframe: TimeframeWindow
+  timeframe: TimeframeWindow,
+  configuredSubjects?: SubjectPreference[]
 ): AnalysisDashboardData {
+  const baseSubjects =
+    configuredSubjects && configuredSubjects.length > 0 ? configuredSubjects : dynamicSubjects;
+
+  const activeSubjects: { id: string; name: string; color: string }[] = baseSubjects.map(s => ({
+    id: s.id,
+    name: s.name,
+    color: s.color
+  }));
+
   const validLogs = logs.filter(l => !l.isMissed);
   const now = Date.now();
   const daysLimit =
@@ -95,27 +159,38 @@ export function computeAnalysisDashboardData(
       ? validLogs
       : validLogs.filter(l => (l.timestamp || 0) >= cutoffMs);
 
+  const extraSubjectsMap = new Map<string, { id: string; name: string; color: string }>();
+
   // 1. Study Time Donut (r = 74, circumference = 2 * pi * 74 = 464.955)
   const circumference = 2 * Math.PI * 74;
-  const subjectMinsMap: Record<SubjectKey, number> = {
-    phys: 0,
-    chem: 0,
-    math: 0,
-    bio: 0
-  };
+  const subjectMinsMap: Record<string, number> = {};
+  activeSubjects.forEach(s => {
+    subjectMinsMap[s.id] = 0;
+  });
 
   filteredLogs.forEach(l => {
-    const sub = (l.subject || 'phys') as SubjectKey;
-    if (subjectMinsMap[sub] !== undefined) {
-      subjectMinsMap[sub] += getTotalStudyTime(l);
-    }
+    const resolvedId = resolveCanonicalSubjectId(l.subject, activeSubjects, extraSubjectsMap);
+    subjectMinsMap[resolvedId] = (subjectMinsMap[resolvedId] || 0) + getTotalStudyTime(l);
   });
+
+  // Also scan 7-day window so any historical unlisted subject used in Daily Activity appears consistently
+  const sevenDayCutoff = now - 7 * 86400000;
+  validLogs
+    .filter(l => (l.timestamp || 0) >= sevenDayCutoff)
+    .forEach(l => {
+      resolveCanonicalSubjectId(l.subject, activeSubjects, extraSubjectsMap);
+    });
+
+  const allChartSubjects: { id: string; name: string; color: string }[] = [
+    ...activeSubjects,
+    ...Array.from(extraSubjectsMap.values())
+  ];
 
   const totalStudyMinutes = Object.values(subjectMinsMap).reduce((a, b) => a + b, 0);
   const totalTimeLabel = formatHoursMinsShort(totalStudyMinutes);
 
   let cumulativeLength = 0;
-  const donutSegments: SubjectDonutSegment[] = CANONICAL_SUBJECTS.map(sub => {
+  const donutSegments: SubjectDonutSegment[] = allChartSubjects.map(sub => {
     const minutes = subjectMinsMap[sub.id] || 0;
     const ratio = totalStudyMinutes > 0 ? minutes / totalStudyMinutes : 0;
     const arcLen = ratio * circumference;
@@ -139,7 +214,7 @@ export function computeAnalysisDashboardData(
   const rawDailyData: {
     dateStr: string;
     dayShort: string;
-    perSubject: Record<SubjectKey, number>;
+    perSubject: Record<string, number>;
     totalMins: number;
   }[] = [];
 
@@ -147,16 +222,17 @@ export function computeAnalysisDashboardData(
     const dStr = getLocalDateString(-i);
     const dateObj = new Date(`${dStr}T12:00:00`);
     const dayShort = dateObj.toLocaleDateString('en-US', { weekday: 'short' });
-    const perSubject: Record<SubjectKey, number> = { phys: 0, chem: 0, math: 0, bio: 0 };
+    const perSubject: Record<string, number> = {};
+    allChartSubjects.forEach(s => {
+      perSubject[s.id] = 0;
+    });
 
     validLogs.forEach(l => {
       const logDate =
         l.dateKey || (l.timestamp ? getLocalDateString(0, new Date(l.timestamp)) : '');
       if (logDate === dStr) {
-        const sub = (l.subject || 'phys') as SubjectKey;
-        if (perSubject[sub] !== undefined) {
-          perSubject[sub] += getTotalStudyTime(l);
-        }
+        const resolvedId = resolveCanonicalSubjectId(l.subject, activeSubjects, extraSubjectsMap);
+        perSubject[resolvedId] = (perSubject[resolvedId] || 0) + getTotalStudyTime(l);
       }
     });
 
@@ -175,7 +251,7 @@ export function computeAnalysisDashboardData(
     let currentBottomY = chartBottomY;
     const segments: DailyStackedBar['segments'] = [];
 
-    CANONICAL_SUBJECTS.forEach(sub => {
+    allChartSubjects.forEach(sub => {
       const mins = day.perSubject[sub.id] || 0;
       if (mins > 0) {
         const hPx = Math.max(3, Math.round((mins / maxScaleMins) * chartHeightPx));
@@ -204,8 +280,10 @@ export function computeAnalysisDashboardData(
   let totalAllErrors = 0;
   let totalPracticeSeconds = 0;
 
-  const practiceTracks: SubjectPracticeTrack[] = CANONICAL_SUBJECTS.map(sub => {
-    const subLogs = filteredLogs.filter(l => l.subject === sub.id);
+  const practiceTracks: SubjectPracticeTrack[] = allChartSubjects.map(sub => {
+    const subLogs = filteredLogs.filter(
+      l => resolveCanonicalSubjectId(l.subject, activeSubjects, extraSubjectsMap) === sub.id
+    );
     let qs = 0;
     let errs = 0;
 

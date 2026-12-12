@@ -1,7 +1,13 @@
 import { audioManager } from "./lib/audio";
 import { ensureValidToken } from './lib/auth';
 import React, { useState, useEffect, useLayoutEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { PlanItem, LogItem, UserSettings, getLocalDateString, getTotalStudyTime, deduplicateLogs } from './types';
+import {
+  useViewportProfile,
+  useModalViewportGuard,
+  MODAL_CLOSE_ALL_EVENT
+} from './hooks/useViewportProfile';
 import Tracker from './components/Tracker';
 import Revision from './components/Revision';
 import ArchiveView from './components/ArchiveView';
@@ -30,6 +36,13 @@ import {
 } from './services/dbService';
 import { syncDailyMasterBlocksToCalendar } from './services/calendarService';
 import { useSubjects } from './context/SubjectContext';
+import { loadGeminiKeyFromFirestore, clearInMemoryGeminiKey } from './lib/gemini';
+import { fetchRevisionPolicyFromFirestore } from './services/settingsService';
+import {
+  applyWallpaperPaletteToCSS,
+  loadStoredWallpaperPalette,
+  extractPaletteFromWallpaper
+} from './utils/wallpaperPalette';
 
 interface AnimatedCounterProps {
   value: number;
@@ -71,6 +84,9 @@ function AnimatedCounter({ value, suffix = '', duration = 1000 }: AnimatedCounte
 
 export default function App() {
   const { subjects } = useSubjects();
+  const profile = useViewportProfile();
+  const isMobile = profile === 'mobile';
+  const isLandscape = profile === 'landscape';
   const [currentTab, setCurrentTab] = useState('command');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [activeDate] = useState(() => getLocalDateString(0));
@@ -82,19 +98,26 @@ export default function App() {
     activeSubjects: subjects.map(s => s.id),
     subjectGoals: {},
     subjectPageTotals: {},
-    uiSounds: localStorage.getItem('axion_ui_sounds') !== 'false'
+    uiSounds: localStorage.getItem('axion_ui_sounds') !== 'false',
+    soundVolume: (() => {
+      const raw = localStorage.getItem('axion_sound_volume');
+      const parsed = raw !== null ? Number(raw) : 0.45;
+      return Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0.45;
+    })()
   }));
 
   const [isLoaded, setIsLoaded] = useState(false);
   const [profileImg, setProfileImg] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<any>(null);
 
-  // Core Glass Styling Depth States (Inherited from DESIGN.md and surface system)
-  const [glassBlur, setGlassBlur] = useState(28);
-  const [glassOpacity, setGlassOpacity] = useState(0.00);
-  const [panelOpacity, setPanelOpacity] = useState(0.82);
+  // Core Visual Engine States
+  const [surfaceMode, setSurfaceMode] = useState<'dark' | 'light'>('dark');
+  const [glassBlur, setGlassBlur] = useState(24);
+  const [panelOpacity, setPanelOpacity] = useState(0.72);
+  const [bgBrightness, setBgBrightness] = useState(100);
+  const [bgGlowEnabled, setBgGlowEnabled] = useState(true);
 
-  // Day Summary celebration modal state
+  // Day Summary celebration modal state (defaults strictly to null/closed)
   const [victoryData, setVictoryData] = useState<{
     focusTime: number;
     pagesCovered: number;
@@ -102,63 +125,95 @@ export default function App() {
     quote: string;
   } | null>(null);
 
+  // Strictly close all modals on tab switch
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent(MODAL_CLOSE_ALL_EVENT));
+    setVictoryData(null);
+  }, [currentTab]);
+
+  // Close Day Summary modal on screen rotation, viewport resize, or Escape
+  useModalViewportGuard(Boolean(victoryData), () => setVictoryData(null));
+
   useEffect(() => {
     audioManager.enabled = userSettings.uiSounds !== false;
-
-    const handleGlobalClick = (e: MouseEvent) => {
-      let target = e.target as HTMLElement | null;
-      while (target && target !== document.body) {
-        if (target.tagName === 'BUTTON') {
-          audioManager.playSuccess();
-          break;
-        }
-        target = target.parentElement;
-      }
-    };
-
-    document.addEventListener('click', handleGlobalClick);
-    return () => {
-      document.removeEventListener('click', handleGlobalClick);
-    };
-  }, [userSettings.uiSounds]);
+    if (typeof userSettings.soundVolume === 'number' && Number.isFinite(userSettings.soundVolume)) {
+      audioManager.volume = Math.max(0, Math.min(1, userSettings.soundVolume));
+    }
+  }, [userSettings.uiSounds, userSettings.soundVolume]);
 
   useLayoutEffect(() => {
-    const customUrl = localStorage.getItem('custom_wallpaper_url');
-    const customColor = localStorage.getItem('custom_wallpaper_color');
-    const savedBlur = localStorage.getItem('ios_glass_blur');
-    const savedOpacity = localStorage.getItem('ios_glass_opacity');
-    const savedPanelOpacity = localStorage.getItem('ios_panel_opacity');
-    
-    if (savedBlur) setGlassBlur(Number(savedBlur));
-    if (savedOpacity) setGlassOpacity(Number(savedOpacity));
-    if (savedPanelOpacity) setPanelOpacity(Number(savedPanelOpacity));
+    const customUrl =
+      localStorage.getItem('axion_custom_wallpaper') ||
+      localStorage.getItem('custom_wallpaper_url') ||
+      '';
+    const savedMode = localStorage.getItem('axion_surface_mode') === 'light' ? 'light' : 'dark';
+    const savedBlurRaw = localStorage.getItem('ios_glass_blur');
+    const savedPanelRaw = localStorage.getItem('ios_panel_opacity');
+    const savedBrightnessRaw = localStorage.getItem('axion_bg_brightness');
+    const savedGlowRaw = localStorage.getItem('axion_bg_glow');
+
+    const initBlur = savedBlurRaw !== null ? Math.max(0, Math.min(40, Number(savedBlurRaw))) : 24;
+    const initAlpha = savedPanelRaw !== null ? Math.max(0.25, Math.min(0.95, Number(savedPanelRaw))) : 0.72;
+    const initBrightness =
+      savedBrightnessRaw !== null ? Math.max(50, Math.min(150, Number(savedBrightnessRaw))) : 100;
+    const initGlow = savedGlowRaw !== null ? savedGlowRaw === 'true' : true;
+
+    setSurfaceMode(savedMode);
+    setGlassBlur(initBlur);
+    setPanelOpacity(initAlpha);
+    setBgBrightness(initBrightness);
+    setBgGlowEnabled(initGlow);
 
     const root = document.documentElement;
     if (!root) return;
-    
+
+    root.dataset.surfaceMode = savedMode;
+    root.style.setProperty('--glass-blur', `${initBlur}px`);
+    root.style.setProperty('--panel-alpha', String(initAlpha));
+    root.style.setProperty('--bg-brightness', `${initBrightness}%`);
+
     if (customUrl) {
-      root.style.setProperty('--wallpaper-url', customUrl.startsWith('url(') || customUrl.startsWith('radial-gradient') || customUrl.startsWith('linear-gradient') ? customUrl : `url("${customUrl}")`);
+      root.style.setProperty(
+        '--wallpaper-url',
+        customUrl.startsWith('url(') ||
+          customUrl.startsWith('radial-gradient') ||
+          customUrl.startsWith('linear-gradient')
+          ? customUrl
+          : `url("${customUrl}")`
+      );
     } else {
-      root.style.setProperty('--wallpaper-url', 'radial-gradient(circle at 20% 20%, rgba(16, 185, 129, 0.14) 0%, rgba(14, 116, 144, 0.10) 35%, #060a12 85%)');
+      root.style.setProperty(
+        '--wallpaper-url',
+        'radial-gradient(circle at 20% 20%, rgba(16, 185, 129, 0.22) 0%, rgba(14, 116, 144, 0.14) 35%, #060a12 85%)'
+      );
     }
-    
-    root.style.setProperty('--theme-primary', customColor || '#10b981');
-    root.style.setProperty('--glass-blur', `${savedBlur ? Number(savedBlur) : 28}px`);
-    root.style.setProperty('--wallpaper-dim', savedOpacity ? String(savedOpacity) : '0.00');
-    root.style.setProperty('--panel-opacity', savedPanelOpacity ? String(savedPanelOpacity) : '0.82');
+
+    const storedPalette = loadStoredWallpaperPalette();
+    applyWallpaperPaletteToCSS(storedPalette);
+
+    if (customUrl && !localStorage.getItem('axion_wallpaper_palette')) {
+      extractPaletteFromWallpaper(customUrl, storedPalette.primary)
+        .then(applyWallpaperPaletteToCSS)
+        .catch(() => {});
+    }
   }, []);
 
   useEffect(() => {
-    if (!isLoaded) return;
     const root = document.documentElement;
     if (!root) return;
+    root.dataset.surfaceMode = surfaceMode;
     root.style.setProperty('--glass-blur', `${glassBlur}px`);
-    root.style.setProperty('--wallpaper-dim', String(glassOpacity));
-    root.style.setProperty('--panel-opacity', String(panelOpacity));
-    localStorage.setItem('ios_glass_blur', String(glassBlur));
-    localStorage.setItem('ios_glass_opacity', String(glassOpacity));
-    localStorage.setItem('ios_panel_opacity', String(panelOpacity));
-  }, [glassBlur, glassOpacity, panelOpacity, isLoaded]);
+    root.style.setProperty('--panel-alpha', String(panelOpacity));
+    root.style.setProperty('--bg-brightness', `${bgBrightness}%`);
+
+    try {
+      localStorage.setItem('axion_surface_mode', surfaceMode);
+      localStorage.setItem('ios_glass_blur', String(glassBlur));
+      localStorage.setItem('ios_panel_opacity', String(panelOpacity));
+      localStorage.setItem('axion_bg_brightness', String(bgBrightness));
+      localStorage.setItem('axion_bg_glow', String(bgGlowEnabled));
+    } catch {}
+  }, [surfaceMode, glassBlur, panelOpacity, bgBrightness, bgGlowEnabled]);
 
   useEffect(() => {
     const handleLogDeleted = (e: Event) => {
@@ -248,6 +303,7 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (user) {
+        loadGeminiKeyFromFirestore(user.uid).catch(() => {});
         try {
           const localLogs = localStorage.getItem("axion_local_logs");
           const migrated = localStorage.getItem("migrated_to_firebase");
@@ -262,6 +318,8 @@ export default function App() {
         } catch (err) {
           console.warn("Auth migration notice:", err);
         }
+      } else {
+        clearInMemoryGeminiKey();
       }
       setCurrentUser(user || null);
     });
@@ -299,6 +357,12 @@ export default function App() {
           console.warn("getUserSettings failed during hydration, falling back to local:", err);
         }
 
+        try {
+          await fetchRevisionPolicyFromFirestore();
+        } catch (err) {
+          console.warn("fetchRevisionPolicyFromFirestore failed during hydration:", err);
+        }
+
         let plan: PlanItem[] = [];
         try {
           plan = await getDailyPlan(activeDate);
@@ -308,7 +372,7 @@ export default function App() {
 
         let allLogs: LogItem[] = [];
         try {
-          allLogs = await getStudyLogs(500);
+          allLogs = await getStudyLogs(1000);
         } catch (err) {
           console.warn("getStudyLogs failed during hydration, falling back to local:", err);
         }
@@ -360,8 +424,39 @@ export default function App() {
             activeSubjects: Array.isArray(settings.activeSubjects) && settings.activeSubjects.length > 0 ? settings.activeSubjects : subjects.map(s => s.id),
             subjectGoals: settings.subjectGoals || {},
             subjectPageTotals: settings.subjectPageTotals || {},
-            uiSounds: settings.uiSounds !== undefined ? settings.uiSounds : (localStorage.getItem('axion_ui_sounds') !== 'false')
+            uiSounds: settings.uiSounds !== undefined ? settings.uiSounds : (localStorage.getItem('axion_ui_sounds') !== 'false'),
+            soundVolume: typeof settings.soundVolume === 'number' && Number.isFinite(settings.soundVolume)
+              ? Math.max(0, Math.min(1, settings.soundVolume))
+              : audioManager.volume,
+            customWallpaper: settings.customWallpaper,
+            wallpaperColor: settings.wallpaperColor,
+            surfaceMode: settings.surfaceMode,
+            glassBlur: settings.glassBlur,
+            panelAlpha: settings.panelAlpha,
+            bgBrightness: settings.bgBrightness,
+            bgGlowEnabled: settings.bgGlowEnabled
           });
+
+          if (settings.surfaceMode === 'light' || settings.surfaceMode === 'dark') {
+            setSurfaceMode(settings.surfaceMode);
+          }
+          if (typeof settings.glassBlur === 'number') {
+            setGlassBlur(Math.max(0, Math.min(40, settings.glassBlur)));
+          }
+          if (typeof settings.panelAlpha === 'number') {
+            setPanelOpacity(Math.max(0.25, Math.min(0.95, settings.panelAlpha)));
+          }
+          if (typeof settings.bgBrightness === 'number') {
+            setBgBrightness(Math.max(50, Math.min(150, settings.bgBrightness)));
+          }
+          if (typeof settings.bgGlowEnabled === 'boolean') {
+            setBgGlowEnabled(settings.bgGlowEnabled);
+          }
+          if (settings.customWallpaper) {
+            extractPaletteFromWallpaper(settings.customWallpaper, settings.wallpaperColor)
+              .then(applyWallpaperPaletteToCSS)
+              .catch(() => {});
+          }
         }
 
         setMorningPlan(plan);
@@ -386,7 +481,7 @@ export default function App() {
 
     let isCancelled = false;
 
-    async function persistData() {
+    const timer = window.setTimeout(async () => {
       try {
         await saveDailyPlan(activeDate, morningPlan);
       } catch (err) {
@@ -400,12 +495,11 @@ export default function App() {
       } catch (err) {
         console.log("saveUserSettings deferred:", err);
       }
-    }
-
-    persistData();
+    }, 350);
 
     return () => {
       isCancelled = true;
+      window.clearTimeout(timer);
     };
   }, [morningPlan, userSettings, isLoaded, activeDate]);
 
@@ -509,7 +603,7 @@ export default function App() {
         quote: quoteFeedback
       });
 
-      audioManager.playChime();
+      audioManager.playMilestone();
     } catch (err: any) {
       console.error("Error in handleCloseDay:", err);
     } finally {
@@ -518,7 +612,6 @@ export default function App() {
   };
 
   const handleOpenNewTask = () => {
-    audioManager.playClick();
     if (currentTab !== 'command') {
       setCurrentTab('command');
       setTimeout(() => {
@@ -554,16 +647,22 @@ export default function App() {
   };
 
   const headerMeta = renderHeaderMeta();
+  const isInnerScrollTab =
+    currentTab === 'command' || currentTab === 'revision' || currentTab === 'archive';
 
   return (
-    <div className="h-screen w-screen flex p-2.5 md:p-4 gap-3 md:gap-4 overflow-hidden box-border relative text-slate-100 bg-transparent">
+    <div
+      className={`h-[100dvh] max-h-[100dvh] w-full flex overflow-hidden box-border relative ax-text bg-transparent ${
+        isMobile ? 'p-0 pb-[56px]' : isLandscape ? 'p-3.5 gap-3.5' : 'p-2 gap-2'
+      }`}
+    >
       {/* Canonical Axion 2px Vector Sprite */}
       <AxionIconSprite />
 
-      {/* Level 0: Environmental Backdrop & Vignette Scrim */}
-      <EnvironmentalCanvas userSettings={userSettings} />
+      {/* Level 0: Environmental Backdrop, Brightness Filter & Optional Radial Glow */}
+      <EnvironmentalCanvas userSettings={userSettings} bgGlowEnabled={bgGlowEnabled} />
 
-      {/* Responsive Spatial Navigation Dock (Tablet & Desktop Persistent, Mobile Capsule) */}
+      {/* Screen-Size-Aware Navigation Dock (Landscape 220/68px, Portrait/Split 64px rail, Mobile 56px bottom bar) */}
       <NavigationDock
         currentTab={currentTab}
         setTab={setCurrentTab}
@@ -574,49 +673,56 @@ export default function App() {
         revisionBadgeCount={revisionDueCount}
       />
 
-      {/* Central Main Operational Window (Level 1 Surface) */}
-      <main className="flex-1 axion-surface-l1 rounded-[24px] flex flex-col overflow-hidden relative z-10 min-w-0">
-        {/* Top Operational Header Bar */}
-        <header className="px-5 md:px-8 py-4 border-b border-white/[0.06] flex items-center justify-between shrink-0 gap-4 bg-black/10">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="flex items-center gap-3 min-w-0">
-              <div
-                className="hidden sm:flex w-8 h-8 rounded-[10px] items-center justify-center border shrink-0"
-                style={{
-                  backgroundColor: 'rgba(255,255,255,0.05)',
-                  borderColor: 'rgba(255,255,255,0.08)'
-                }}
-              >
-                <AxIcon name={headerMeta.icon} className="w-5 h-5 text-white ax-icon-white" />
-              </div>
-              <h1 className="text-[17px] md:text-[19px] font-bold tracking-tight text-white truncate">
+      {/* Central Main Operational Window (Level 1 Surface, Locked Viewport Height) */}
+      <main
+        className={`flex-1 min-h-0 min-w-0 axion-surface-l1 flex flex-col overflow-hidden relative z-10 ${
+          isMobile ? 'rounded-none border-x-0 border-t-0' : isLandscape ? 'rounded-[24px]' : 'rounded-[20px]'
+        }`}
+      >
+        {/* Pinned Top Operational Header Bar */}
+        <header
+          className={`sticky top-0 z-20 border-b ax-header-glass flex items-center justify-between shrink-0 gap-3 ${
+            isMobile ? 'px-3.5 py-2' : isLandscape ? 'px-7 py-3.5' : 'px-4 py-3'
+          }`}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {!isMobile && (
+                <div className="flex w-8 h-8 rounded-[10px] items-center justify-center border ax-well-chip shrink-0">
+                  <AxIcon name={headerMeta.icon} className="w-5 h-5 ax-text" />
+                </div>
+              )}
+              <h1 className="text-[17px] lg:text-[19px] font-bold tracking-tight ax-text truncate">
                 {headerMeta.title}
               </h1>
             </div>
           </div>
 
           {/* Right Header Controls */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             {currentTab === 'command' && (
               <button
                 onClick={handleCloseDay}
                 disabled={isSyncing}
-                className="ax-pressable px-3.5 py-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs font-semibold text-white flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                className="ax-pressable min-h-[44px] min-w-[44px] px-3 py-2 rounded-xl ax-well-chip hover:opacity-90 text-xs font-semibold ax-text flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                 title="Close Day"
               >
                 <AxIcon
                   name="resync"
-                  className={`w-5 h-5 text-white ax-icon-white ${isSyncing ? 'animate-spin' : ''}`}
+                  className={`w-5 h-5 ax-text ${isSyncing ? 'animate-spin' : ''}`}
                 />
-                <span className="hidden sm:inline">
-                  {isSyncing ? 'Closing...' : 'Close Day'}
-                </span>
+                {!isMobile && (
+                  <span>{isSyncing ? 'Closing...' : 'Close Day'}</span>
+                )}
               </button>
             )}
 
             <button
-              onClick={() => setCurrentTab('account')}
-              className="ax-pressable w-9 h-9 rounded-xl border border-white/10 bg-black/40 hover:border-white/25 flex items-center justify-center relative cursor-pointer overflow-hidden shrink-0"
+              onClick={() => {
+                audioManager.playNav();
+                setCurrentTab('account');
+              }}
+              className="ax-pressable min-h-[44px] min-w-[44px] w-11 h-11 sm:w-9 sm:h-9 sm:min-h-[36px] sm:min-w-[36px] rounded-xl ax-well-chip flex items-center justify-center relative cursor-pointer overflow-hidden shrink-0"
               title="Account"
             >
               {profileImg ? (
@@ -627,15 +733,34 @@ export default function App() {
                   className="w-full h-full object-cover"
                 />
               ) : (
-                <AxIcon name="account" className="w-4 h-4 text-white ax-icon-white" />
+                <AxIcon name="account" className="w-4 h-4 ax-text" />
               )}
             </button>
           </div>
         </header>
 
-        {/* Scrollable Operational Viewport (pb-32 on mobile to guarantee clear scroll above dock & fixed buttons) */}
-        <div className="flex-1 overflow-y-auto px-5 md:px-8 py-6 pb-32 md:pb-24 min-w-0">
-          <div key={currentTab} className="ax-route-enter max-w-7xl w-full mx-auto flex flex-col gap-6">
+        {/* Operational Viewport:
+            - Tracker / Revision / Archive own inner-only scroll containers with pinned sticky headers/search bars
+            - Analysis / Goals / Account / Settings scroll cleanly within the locked main shell */}
+        <div
+          className={
+            isInnerScrollTab
+              ? `flex-1 min-h-0 flex flex-col overflow-hidden min-w-0 ${
+                  isMobile ? 'px-3 py-2.5' : isLandscape ? 'px-6 py-4' : 'px-4 py-3.5'
+                }`
+              : `flex-1 min-h-0 overflow-y-auto overscroll-contain min-w-0 ${
+                  isMobile ? 'px-3 py-3 pb-24' : isLandscape ? 'px-7 py-6 pb-24' : 'px-4 py-4 pb-24'
+                }`
+          }
+        >
+          <div
+            key={currentTab}
+            className={
+              isInnerScrollTab
+                ? 'ax-route-enter flex-1 min-h-0 max-w-7xl w-full mx-auto flex flex-col overflow-hidden'
+                : 'ax-route-enter max-w-7xl w-full mx-auto flex flex-col gap-6'
+            }
+          >
             {currentTab === 'command' && (
               <Tracker
                 morningPlan={morningPlan}
@@ -683,29 +808,38 @@ export default function App() {
               <SettingsView
                 userSettings={userSettings}
                 setUserSettings={setUserSettings}
+                surfaceMode={surfaceMode}
+                setSurfaceMode={setSurfaceMode}
                 glassBlur={glassBlur}
                 setGlassBlur={setGlassBlur}
-                glassOpacity={glassOpacity}
-                setGlassOpacity={setGlassOpacity}
                 panelOpacity={panelOpacity}
                 setPanelOpacity={setPanelOpacity}
+                bgBrightness={bgBrightness}
+                setBgBrightness={setBgBrightness}
+                bgGlowEnabled={bgGlowEnabled}
+                setBgGlowEnabled={setBgGlowEnabled}
               />
             )}
           </div>
         </div>
       </main>
 
-      {/* Unified Fixed Floating Action Cluster (Level 3 Floating Elements, z-[80] sits above mobile dock z-[75]) */}
-      <div className="fixed bottom-[74px] right-3.5 md:bottom-6 md:right-6 z-[80] flex items-center gap-2.5 md:gap-3 pointer-events-auto">
-        {/* Fixed New Task Button: Circular 48px (+) on mobile, expanded pill on desktop */}
+      {/* Unified Fixed Floating Action Cluster (Clears 56px mobile bottom bar with >=44px tap targets) */}
+      <div
+        className={`fixed z-[80] flex items-center gap-2.5 pointer-events-auto ${
+          isMobile ? 'bottom-[68px] right-3' : 'bottom-5 right-5 gap-3'
+        }`}
+      >
         <button
           onClick={handleOpenNewTask}
-          className="ax-pressable h-12 w-12 md:w-auto md:px-5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 shadow-[0_12px_28px_rgba(16,185,129,0.40)] cursor-pointer shrink-0 transition-transform active:scale-95"
+          className={`ax-pressable ax-accent-btn h-12 min-h-[48px] min-w-[48px] rounded-full font-bold text-xs flex items-center justify-center gap-2 shadow-lg cursor-pointer shrink-0 border ${
+            isLandscape ? 'w-auto px-5' : 'w-12'
+          }`}
           title="New Task"
           aria-label="New Task"
         >
-          <AxIcon name="plus" className="w-5 h-5 text-slate-950 shrink-0" />
-          <span className="hidden md:inline font-bold">New Task</span>
+          <AxIcon name="plus" className="w-5 h-5 shrink-0" />
+          {isLandscape && <span className="font-bold">New Task</span>}
         </button>
 
         {/* Fixed Chatbot Assistant Launcher */}
@@ -719,64 +853,95 @@ export default function App() {
 
       <OfflineIndicator />
 
-      {/* Day Summary Modal */}
-      {victoryData && (
-        <div className="fixed inset-0 axion-surface-l3 z-[100] flex items-center justify-center p-4">
-          <div className="axion-surface-l1 p-7 max-w-md w-full text-slate-100 flex flex-col gap-6 relative border border-white/15 shadow-2xl rounded-[26px] modal-emerge">
-            <div className="flex flex-col items-center text-center gap-2">
-              <div className="w-14 h-14 rounded-2xl bg-emerald-500/10 flex items-center justify-center border border-emerald-500/30 text-emerald-400 mb-1">
-                <AxIcon name="tick" className="w-6 h-6 text-emerald-400" />
-              </div>
-              <h3 className="text-xl font-bold tracking-tight text-white">Day Summary</h3>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3">
-              <div className="axion-surface-l2 p-3.5 flex flex-col items-center text-center">
-                <AxIcon name="time" className="w-5 h-5 text-emerald-400 mb-1.5" />
-                <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                  Focus
-                </span>
-                <span className="text-lg font-bold font-mono text-emerald-400 mt-1 tabular-nums">
-                  <AnimatedCounter value={victoryData.focusTime} suffix="m" />
-                </span>
-              </div>
-              <div className="axion-surface-l2 p-3.5 flex flex-col items-center text-center">
-                <AxIcon name="pages" className="w-5 h-5 text-sky-400 mb-1.5" />
-                <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                  Pages
-                </span>
-                <span className="text-lg font-bold font-mono text-sky-400 mt-1 tabular-nums">
-                  <AnimatedCounter value={victoryData.pagesCovered} />
-                </span>
-              </div>
-              <div className="axion-surface-l2 p-3.5 flex flex-col items-center text-center">
-                <AxIcon name="mcq" className="w-5 h-5 text-amber-400 mb-1.5" />
-                <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                  MCQs
-                </span>
-                <span className="text-lg font-bold font-mono text-amber-400 mt-1 tabular-nums">
-                  <AnimatedCounter value={victoryData.questionsSolved} />
-                </span>
-              </div>
-            </div>
-
-            <div className="glass-inner-well p-4 text-center italic text-slate-300 text-xs leading-relaxed">
-              "{victoryData.quote}"
-            </div>
-
-            <button
+      {/* Full-Viewport Locked Day Summary Overlay / Side Sheet */}
+      {victoryData &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="ax-locked-modal-backdrop z-[110] flex justify-end items-end sm:items-stretch">
+            <div
+              className="absolute inset-0"
               onClick={() => {
+                audioManager.playModalClose();
                 setVictoryData(null);
-                audioManager.playSuccess();
               }}
-              className="w-full py-3 text-slate-950 font-bold rounded-xl text-xs transition-all shadow-lg cursor-pointer"
-              style={{ backgroundColor: 'var(--theme-primary, #10b981)' }}
+            />
+            <div
+              onClick={e => e.stopPropagation()}
+              className="ax-locked-modal-sheet ax-modal-sheet-enter relative z-10 w-full sm:w-[440px] lg:w-[460px] rounded-none sm:rounded-l-[24px] ax-window border-l ax-border-glass ax-text"
             >
-              Done
-            </button>
-          </div>
-        </div>
-      )}
+              <div className="px-5 py-4 border-b ax-border-subtle ax-header-glass flex items-center justify-between shrink-0">
+                <h3 className="text-lg font-bold tracking-tight ax-text">Day Summary</h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    audioManager.playModalClose();
+                    setVictoryData(null);
+                  }}
+                  className="ax-pressable min-w-[44px] min-h-[44px] w-11 h-11 sm:w-9 sm:h-9 sm:min-w-[36px] sm:min-h-[36px] rounded-xl ax-well-chip flex items-center justify-center ax-text cursor-pointer"
+                  aria-label="Close"
+                >
+                  <AxIcon name="close" className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="ax-locked-modal-body px-5 py-6 flex flex-col justify-center gap-6">
+                <div className="flex flex-col items-center text-center gap-2">
+                  <div className="w-14 h-14 rounded-2xl ax-accent-pill flex items-center justify-center border mb-1">
+                    <AxIcon name="tick" className="w-6 h-6" />
+                  </div>
+                  <h4 className="text-xl font-bold tracking-tight ax-text">Day Complete</h4>
+                </div>
+
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="axion-surface-l2 p-3.5 flex flex-col items-center text-center">
+                    <AxIcon name="time" className="w-5 h-5 ax-status-emerald mb-1.5" />
+                    <span className="text-[10px] uppercase tracking-wider ax-text-muted font-semibold">
+                      Focus
+                    </span>
+                    <span className="text-lg font-bold font-mono ax-status-emerald mt-1 tabular-nums">
+                      <AnimatedCounter value={victoryData.focusTime} suffix="m" />
+                    </span>
+                  </div>
+                  <div className="axion-surface-l2 p-3.5 flex flex-col items-center text-center">
+                    <AxIcon name="pages" className="w-5 h-5 ax-status-sky mb-1.5" />
+                    <span className="text-[10px] uppercase tracking-wider ax-text-muted font-semibold">
+                      Pages
+                    </span>
+                    <span className="text-lg font-bold font-mono ax-status-sky mt-1 tabular-nums">
+                      <AnimatedCounter value={victoryData.pagesCovered} />
+                    </span>
+                  </div>
+                  <div className="axion-surface-l2 p-3.5 flex flex-col items-center text-center">
+                    <AxIcon name="mcq" className="w-5 h-5 ax-status-amber mb-1.5" />
+                    <span className="text-[10px] uppercase tracking-wider ax-text-muted font-semibold">
+                      MCQs
+                    </span>
+                    <span className="text-lg font-bold font-mono ax-status-amber mt-1 tabular-nums">
+                      <AnimatedCounter value={victoryData.questionsSolved} />
+                    </span>
+                  </div>
+                </div>
+
+                <div className="glass-inner-well p-4 text-center italic ax-text-secondary text-xs leading-relaxed">
+                  "{victoryData.quote}"
+                </div>
+              </div>
+
+              <div className="px-5 py-4 border-t ax-border-subtle ax-header-glass shrink-0">
+                <button
+                  onClick={() => {
+                    audioManager.playModalClose();
+                    setVictoryData(null);
+                  }}
+                  className="ax-pressable ax-accent-btn w-full min-h-[44px] py-3 font-bold rounded-xl text-xs cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

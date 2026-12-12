@@ -1,1 +1,12 @@
 node_modules
+dist
+dev-dist
+.env
+.env.*
+!.env.example
+.dev.env.json
+*.log
+.DS_Store
+patch_*.js
+fix_*.cjs
+clean_*.cjs
