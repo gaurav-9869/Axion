@@ -408,8 +408,89 @@ export async function generateWithGemini(
   }
 }
 
+async function* streamDirectV1Beta(
+  prompt: string,
+  apiKey: string
+): AsyncGenerator<string, void, unknown> {
+  const modelsToTry = ['gemini-helium', FALLBACK_GEMINI_MODEL];
+  let lastStatus = 500;
+  let lastMessage = '';
+
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const model = modelsToTry[i];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`;
+    const body: Record<string, any> = {
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      ...(model === 'gemini-helium'
+        ? { generationConfig: { thinkingConfig: { thinkingLevel: 'MINIMAL' } } }
+        : {})
+    };
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify(body)
+    });
+
+    if (res.ok && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split(/\r?\n\r?\n/);
+        buffer = events.pop() || '';
+
+        for (const ev of events) {
+          for (const line of ev.split(/\r?\n/)) {
+            if (!line.startsWith('data:')) continue;
+            const raw = line.slice(5).trim();
+            if (!raw || raw === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(raw);
+              const parts = parsed?.candidates?.[0]?.content?.parts;
+              if (Array.isArray(parts)) {
+                const chunkText = parts.map((p: any) => p?.text || '').join('');
+                if (chunkText) yield chunkText;
+              }
+            } catch {}
+          }
+        }
+      }
+      return;
+    }
+
+    lastStatus = res.status;
+    try {
+      const errJson = await res.json();
+      lastMessage = errJson?.error?.message || '';
+    } catch {
+      lastMessage = res.statusText || '';
+    }
+
+    const lowerMsg = lastMessage.toLowerCase();
+    const isAuthFailure =
+      res.status === 401 ||
+      res.status === 403 ||
+      lowerMsg.includes('api_key_invalid') ||
+      lowerMsg.includes('api key not valid');
+
+    if (i > 0 || isAuthFailure) {
+      throw new Error(formatReadableGeminiError(lastStatus, lastMessage));
+    }
+  }
+
+  throw new Error(formatReadableGeminiError(lastStatus, lastMessage));
+}
+
 /**
- * Server-side streaming utility via Server-Sent Events (SSE), with non-streaming fallback on static hosts.
+ * Server-side streaming utility via Server-Sent Events (SSE), with true SSE streaming fallback on static hosts.
  */
 export async function* streamWithGemini(prompt: string): AsyncGenerator<string, void, unknown> {
   const activeUid = auth.currentUser?.uid || null;
@@ -417,61 +498,79 @@ export async function* streamWithGemini(prompt: string): AsyncGenerator<string, 
     await loadGeminiKeyFromFirestore(activeUid);
   }
 
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json'
-  };
-  if (inMemorySessionKey) {
-    headers['x-gemini-api-key'] = inMemorySessionKey;
-  }
+  const isKnownStaticHost =
+    typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io');
 
-  const res = await fetch('/api/gemini/stream', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ prompt })
-  });
+  if (!isKnownStaticHost) {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json'
+    };
+    if (inMemorySessionKey) {
+      headers['x-gemini-api-key'] = inMemorySessionKey;
+    }
 
-  const contentType = res.headers.get('content-type') || '';
-  if (!res.ok || !res.body || (!contentType.includes('text/event-stream') && !contentType.includes('application/json'))) {
-    if (res.status === 404 || res.status === 405 || contentType.includes('text/html')) {
-      const fullText = await generateWithGemini(prompt);
-      if (fullText) yield fullText;
+    let res: Response | null = null;
+    try {
+      res = await fetch('/api/gemini/stream', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ prompt })
+      });
+    } catch {
+      res = null;
+    }
+
+    const contentType = res?.headers.get('content-type') || '';
+    if (res && res.ok && res.body && contentType.includes('text/event-stream')) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split(/\r?\n\r?\n/);
+        buffer = events.pop() || '';
+
+        for (const ev of events) {
+          for (const line of ev.split(/\r?\n/)) {
+            if (!line.startsWith('data:')) continue;
+            const raw = line.slice(5).trim();
+            if (!raw) continue;
+            if (raw === '[DONE]') return;
+            try {
+              const parsed = JSON.parse(raw);
+              if (parsed.error) throw new Error(parsed.error);
+              if (parsed.text) yield parsed.text;
+            } catch (e) {
+              if (e instanceof Error && e.message !== raw) throw e;
+            }
+          }
+        }
+      }
       return;
     }
 
-    let serverError = '';
-    try {
-      const errData = await res.json();
-      serverError = errData?.error || '';
-    } catch {}
-    throw new Error(formatReadableGeminiError(res.status, serverError));
-  }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n\n');
-    buffer = lines.pop() || '';
-
-    for (const line of lines) {
-      if (line.startsWith('data: ')) {
-        const raw = line.slice(6).trim();
-        if (raw === '[DONE]') return;
-        try {
-          const parsed = JSON.parse(raw);
-          if (parsed.error) throw new Error(parsed.error);
-          if (parsed.text) yield parsed.text;
-        } catch (e) {
-          if (e instanceof Error && e.message !== raw) throw e;
-        }
-      }
+    if (res && !res.ok && res.status !== 404 && res.status !== 405 && !contentType.includes('text/html')) {
+      let serverError = '';
+      try {
+        const errData = await res.json();
+        serverError = errData?.error || '';
+      } catch {}
+      throw new Error(formatReadableGeminiError(res.status, serverError));
     }
   }
+
+  if (!inMemorySessionKey) {
+    if (!auth.currentUser) {
+      throw new Error('Sign in with Google and save your Gemini API key in Settings > Gemini API.');
+    }
+    throw new Error('Missing Gemini API key. Open Settings > Gemini API to save your key.');
+  }
+
+  yield* streamDirectV1Beta(prompt, inMemorySessionKey);
 }
 
 /**

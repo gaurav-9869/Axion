@@ -385,22 +385,24 @@ export async function createStudySession(input: CreateSessionInput): Promise<{ s
       const topLower = resolvedTopic.toLowerCase();
       const targetKey = generateTopicKey(subject, resolvedTopic, resolvedChapter);
 
-      // Prefer pending plan matching subject + chapter/topic
+      // Prefer pending plan matching subject + topic (never collide distinct topics sharing a chapter)
       const matchingPlan = plansForDay.find(p => {
-        if (normalizeSubjectKey(p.subject) !== subject) return false;
+        if (normalizeSubjectKey(p.subject) !== subject || p.status === 'completed') return false;
         const pChap = (p.chapter || p.topic || '').trim().toLowerCase();
         const pTop = (p.topic || p.chapter || '').trim().toLowerCase();
         const pKey = generateTopicKey(p.subject, p.topic, p.chapter);
-        return (
-          p.status !== 'completed' &&
-          (pKey === targetKey ||
-            pChap === chapLower ||
-            pTop === chapLower ||
-            pChap === topLower ||
-            pTop === topLower ||
-            (pChap && chapLower.includes(pChap)) ||
-            (pTop && chapLower.includes(pTop)))
-        );
+        if (pKey === targetKey) return true;
+        if (!pTop || !topLower) return false;
+
+        const topicsMatch =
+          pTop === topLower ||
+          ((pTop === pChap || topLower === chapLower) &&
+            (pTop.includes(topLower) || topLower.includes(pTop)));
+        if (!topicsMatch) return false;
+
+        const bothDistinctChapters =
+          pChap !== pTop && chapLower !== topLower;
+        return !bothDistinctChapters || pChap === chapLower;
       });
 
       if (matchingPlan && matchingPlan.id) {
@@ -430,7 +432,7 @@ export async function createStudySession(input: CreateSessionInput): Promise<{ s
 
     const isExercise = sessionType === 'Exercise';
 
-    // Strictly match existing parent chapter/topic (trim + case-insensitive) to avoid duplicate entries
+    // Match existing parent strictly by topic (never merge distinct topics under the same chapter)
     const cleanSubLower = subject.trim().toLowerCase();
     const cleanChapLower = resolvedChapter.trim().replace(/\s+/g, ' ').toLowerCase();
     const cleanTopicLower = resolvedTopic.trim().replace(/\s+/g, ' ').toLowerCase();
@@ -439,15 +441,21 @@ export async function createStudySession(input: CreateSessionInput): Promise<{ s
           if (!l || l.sessionType === 'Exercise' || (l.subject || '').trim().toLowerCase() !== cleanSubLower) return false;
           const lTopic = (l.topic || '').trim().replace(/\s+/g, ' ').toLowerCase();
           const lChap = (l.chapter || '').trim().replace(/\s+/g, ' ').toLowerCase();
-          return (
-            (cleanTopicLower && (lTopic === cleanTopicLower || lChap === cleanTopicLower)) ||
-            (cleanChapLower && (lChap === cleanChapLower || lTopic === cleanChapLower))
-          );
+          if (!cleanTopicLower || lTopic !== cleanTopicLower) return false;
+          const bothDistinctChapters =
+            lChap && cleanChapLower && lChap !== lTopic && cleanChapLower !== cleanTopicLower;
+          return !bothDistinctChapters || lChap === cleanChapLower;
         })
       : undefined;
 
-    const canonicalChapter = matchedParentLog?.chapter?.trim() || resolvedChapter.trim().replace(/\s+/g, ' ');
-    const canonicalTopic = matchedParentLog?.topic?.trim() || resolvedTopic.trim().replace(/\s+/g, ' ');
+    const canonicalChapter =
+      matchedParentLog &&
+      matchedParentLog.chapter &&
+      (matchedParentLog.chapter.trim().toLowerCase() === cleanChapLower || cleanChapLower === cleanTopicLower)
+        ? matchedParentLog.chapter.trim()
+        : resolvedChapter.trim().replace(/\s+/g, ' ');
+    const canonicalTopic =
+      matchedParentLog?.topic?.trim() || resolvedTopic.trim().replace(/\s+/g, ' ');
     const resolvedRetention =
       input.retentionScore !== undefined ? Math.min(10, Math.max(1, input.retentionScore)) : 5;
 

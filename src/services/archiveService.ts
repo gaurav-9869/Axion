@@ -326,3 +326,138 @@ export function buildCalendarMonthGrid(
 
   return cells;
 }
+
+import {
+  SessionMode,
+  normalizeLogRecord
+} from '../types';
+import {
+  buildTopicHistories,
+  calculateAdaptiveInterval,
+  generateTopicKey,
+  SPACED_REPETITION_CONFIG
+} from '../lib/revision/revisionEngine';
+import { getIntervalSettings } from './settingsService';
+import { saveStudyLog, cleanUndefined } from './dbService';
+import { auth, db, doc, setDoc } from '../firebase';
+
+export interface EditStudySessionInput {
+  subject: string;
+  sessionType: SessionMode;
+  dateKey: string;
+  chapter: string;
+  topic: string;
+  activeMins: number;
+  practiceMins?: number;
+  checkingMins?: number;
+  startPage?: number;
+  endPage?: number;
+  mcqCount?: number;
+  errors?: number;
+  retentionScore?: number;
+  notes?: string;
+  frictionAnalysis?: string;
+}
+
+/**
+ * Updates an existing logged session from Archive, normalizes fields, recalculates spaced
+ * repetition stage/dueDate (for Study/Revise), updates revisionQueue, and persists the record.
+ */
+export async function editStudySession(
+  originalLog: LogItem,
+  updates: EditStudySessionInput,
+  allLogs: LogItem[]
+): Promise<LogItem> {
+  const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(updates.dateKey)
+    ? updates.dateKey
+    : extractDateKeyFromLog(originalLog);
+
+  // Preserve original time-of-day when moving/keeping date
+  let nextTimestamp = originalLog.timestamp || Date.now();
+  const origDateKey = extractDateKeyFromLog(originalLog);
+  if (cleanDate !== origDateKey) {
+    const origDateObj = new Date(nextTimestamp);
+    const [y, m, d] = cleanDate.split('-').map(Number);
+    const hours = !isNaN(origDateObj.getTime()) ? origDateObj.getHours() : 12;
+    const mins = !isNaN(origDateObj.getTime()) ? origDateObj.getMinutes() : 0;
+    const secs = !isNaN(origDateObj.getTime()) ? origDateObj.getSeconds() : 0;
+    nextTimestamp = new Date(y, m - 1, d, hours, mins, secs).getTime();
+  }
+
+  const cleanTopic = updates.topic.trim().replace(/\s+/g, ' ') || updates.chapter.trim().replace(/\s+/g, ' ') || originalLog.topic;
+  const cleanChapter = updates.chapter.trim().replace(/\s+/g, ' ') || cleanTopic;
+  const isExercise = updates.sessionType === 'Exercise';
+
+  const draft: LogItem = {
+    ...originalLog,
+    id: originalLog.id,
+    timestamp: nextTimestamp,
+    dateKey: cleanDate,
+    subject: updates.subject,
+    sessionType: updates.sessionType,
+    chapter: cleanChapter,
+    topic: cleanTopic,
+    activeMins: Math.max(0, Number(updates.activeMins) || 0),
+    studyMinutes: Math.max(0, Number(updates.activeMins) || 0),
+    practiceMins: updates.practiceMins && updates.practiceMins > 0 ? Number(updates.practiceMins) : undefined,
+    practiceMinutes: updates.practiceMins && updates.practiceMins > 0 ? Number(updates.practiceMins) : 0,
+    checkingMins: updates.checkingMins && updates.checkingMins > 0 ? Number(updates.checkingMins) : undefined,
+    checkingMinutes: updates.checkingMins && updates.checkingMins > 0 ? Number(updates.checkingMins) : 0,
+    startPage: updates.startPage !== undefined && updates.startPage > 0 ? Number(updates.startPage) : undefined,
+    endPage: updates.endPage !== undefined && updates.endPage > 0 ? Number(updates.endPage) : undefined,
+    mcqCount: updates.mcqCount !== undefined && updates.mcqCount > 0 ? Number(updates.mcqCount) : undefined,
+    errors: updates.errors !== undefined && updates.errors >= 0 ? Number(updates.errors) : 0,
+    retentionScore: isExercise ? undefined : Math.min(10, Math.max(1, Number(updates.retentionScore) || 8)),
+    notes: updates.notes ?? '',
+    frictionAnalysis: updates.frictionAnalysis?.trim() || undefined
+  };
+
+  if (isExercise) {
+    draft.revisionStage = undefined;
+    draft.nextReviewDate = undefined;
+  } else {
+    const policy = getIntervalSettings();
+    const combined = allLogs.some(l => l.id === draft.id)
+      ? allLogs.map(l => (l.id === draft.id ? draft : l))
+      : [draft, ...allLogs];
+    const histories = buildTopicHistories(combined, policy);
+    const topicKey = generateTopicKey(draft.subject, draft.topic, draft.chapter);
+    const summary = histories.get(topicKey);
+    if (summary) {
+      const adaptive = calculateAdaptiveInterval(summary, SPACED_REPETITION_CONFIG, policy);
+      draft.revisionStage = adaptive.stageIndex;
+      draft.nextReviewDate = adaptive.dueDate;
+
+      const uid = auth.currentUser?.uid;
+      if (uid && summary.topicKey) {
+        const safeQueueId = summary.topicKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+        if (safeQueueId) {
+          setDoc(
+            doc(db, 'users', uid, 'revisionQueue', safeQueueId),
+            cleanUndefined({
+              id: safeQueueId,
+              topicKey: summary.topicKey,
+              subject: draft.subject,
+              chapter: draft.chapter || draft.topic,
+              topic: draft.topic,
+              stageIndex: adaptive.stageIndex,
+              intervalDays: adaptive.intervalDays,
+              lastRetentionScore: draft.retentionScore,
+              dueDate: adaptive.dueDate,
+              updatedAt: Date.now()
+            }),
+            { merge: true }
+          ).catch(() => {});
+        }
+      }
+    }
+  }
+
+  const normalized = normalizeLogRecord(draft);
+  await saveStudyLog(normalized);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('axion-log-updated', { detail: { log: normalized } }));
+  }
+  return normalized;
+}
+

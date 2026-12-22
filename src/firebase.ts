@@ -21,10 +21,13 @@ import {
   where,
   orderBy,
   limit,
+  startAfter,
   writeBatch,
   deleteDoc,
   getDocFromServer,
-  serverTimestamp
+  serverTimestamp,
+  QueryDocumentSnapshot,
+  DocumentData
 } from "firebase/firestore";
 import firebaseConfigJson from '../firebase-applet-config.json';
 
@@ -91,8 +94,10 @@ export {
   where,
   orderBy,
   limit,
+  startAfter,
   writeBatch,
   deleteDoc,
   getDocFromServer,
   serverTimestamp
 };
+export type { QueryDocumentSnapshot, DocumentData };

@@ -220,9 +220,9 @@ export function buildTopicHistories(
 
   const validLogs = uniqueLogs.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
 
-  // Secondary chapter-level index so a revision logged with only chapter name attaches
-  // cleanly to an existing parent chapter/topic instead of creating a duplicate card.
-  const subjectChapterToKey = new Map<string, string>();
+  // Secondary topic-level index so a revision logged without a separate chapter name attaches
+  // cleanly to an existing matching topic without merging distinct topics that share a chapter.
+  const subjectTopicToKey = new Map<string, string>();
 
   for (const log of validLogs) {
     const cleanSubject = normalizeChapterText(log.subject) || 'bio';
@@ -237,11 +237,11 @@ export function buildTopicHistories(
     const topKey = normalizeChapterKey(cleanTopic);
 
     if (!map.has(key)) {
-      // Check if an existing parent chapter matches case-insensitively when chapter === topic
+      // Only attach when chapter is omitted or equal to topic, and an existing topic matches topKey
       if (!cleanChapter || chapKey === topKey) {
-        const existingByChap = subjectChapterToKey.get(`${subKey}::${topKey}`);
-        if (existingByChap && map.has(existingByChap)) {
-          key = existingByChap;
+        const existingByTopic = subjectTopicToKey.get(`${subKey}::${topKey}`);
+        if (existingByTopic && map.has(existingByTopic)) {
+          key = existingByTopic;
         }
       }
     }
@@ -281,16 +281,10 @@ export function buildTopicHistories(
       };
       map.set(key, summary);
 
-      if (chapKey) {
-        const idxKey = `${subKey}::${chapKey}`;
-        if (!subjectChapterToKey.has(idxKey)) {
-          subjectChapterToKey.set(idxKey, key);
-        }
-      }
       if (topKey) {
         const idxKey = `${subKey}::${topKey}`;
-        if (!subjectChapterToKey.has(idxKey)) {
-          subjectChapterToKey.set(idxKey, key);
+        if (!subjectTopicToKey.has(idxKey)) {
+          subjectTopicToKey.set(idxKey, key);
         }
       }
     }

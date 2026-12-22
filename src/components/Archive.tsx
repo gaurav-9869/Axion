@@ -1,34 +1,44 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { LogItem, getSubjectConfig, getTotalStudyTime, deduplicateLogs } from '../types';
-import { getStudyLogs, deleteStudyLog } from '../services/dbService';
+import { LogItem, SessionMode, getSubjectConfig, getTotalStudyTime, deduplicateLogs } from '../types';
+import { getRecentStudyLogs, getStudyLogsPage, deleteStudyLog } from '../services/dbService';
 import { useSubjects } from '../context/SubjectContext';
 import { AxIcon } from './AxionIcons';
 import { sound } from '../utils/sound';
 import { useViewportProfile, useModalViewportGuard } from '../hooks/useViewportProfile';
 import {
   filterAndSortArchiveLogs,
-  buildCalendarMonthGrid
+  buildCalendarMonthGrid,
+  editStudySession,
+  extractDateKeyFromLog
 } from '../services/archiveService';
 
 import { auth, onAuthStateChanged } from '../firebase';
 
 const MODE_OPTIONS = ['ALL', 'Study', 'Revise', 'Exercise'] as const;
+const SESSION_MODES: SessionMode[] = ['Study', 'Revise', 'Exercise'];
+const BATCH_SIZE = 20;
 
 export interface ArchiveProps {
   logs?: LogItem[];
   setLogs?: React.Dispatch<React.SetStateAction<LogItem[]>>;
+  loadingMoreHistory?: boolean;
 }
 
-export default function Archive({ logs: propLogs, setLogs: propSetLogs }: ArchiveProps = {}) {
+export default function Archive({
+  logs: propLogs,
+  setLogs: propSetLogs,
+  loadingMoreHistory = false
+}: ArchiveProps = {}) {
   const { subjects } = useSubjects();
   const profile = useViewportProfile();
   const isMobile = profile === 'mobile';
   const isLandscape = profile === 'landscape';
+  const hasPropLogs = propLogs !== undefined;
   const [internalLogs, setInternalLogs] = useState<LogItem[]>([]);
   const logs = propLogs ?? internalLogs;
   const setLogs = propSetLogs ?? setInternalLogs;
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!hasPropLogs);
 
   // Search, Subject, Mode, Date & Sort Controls
   const [searchQuery, setSearchQuery] = useState('');
@@ -37,6 +47,10 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [sortOrder, setSortOrder] = useState<'DESC' | 'ASC'>('DESC');
 
+  // Chunked progressive DOM rendering
+  const [visibleCount, setVisibleCount] = useState(BATCH_SIZE);
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+
   // Unified Filter & Calendar Sheet (defaults strictly to false)
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [calendarMonth, setCalendarMonth] = useState(() => new Date());
@@ -44,6 +58,25 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
   // Session Inspector & Back Navigation Gesture State (defaults strictly to null/closed)
   const [selectedSession, setSelectedSession] = useState<LogItem | null>(null);
   const [isInspectorClosing, setIsInspectorClosing] = useState(false);
+
+  // Edit Session Modal State (defaults strictly to null/closed)
+  const [editingSession, setEditingSession] = useState<LogItem | null>(null);
+  const [editSubject, setEditSubject] = useState<string>('phys');
+  const [editMode, setEditMode] = useState<SessionMode>('Study');
+  const [editDateKey, setEditDateKey] = useState<string>('');
+  const [editChapter, setEditChapter] = useState<string>('');
+  const [editTopic, setEditTopic] = useState<string>('');
+  const [editActiveMins, setEditActiveMins] = useState<string>('30');
+  const [editPracticeMins, setEditPracticeMins] = useState<string>('');
+  const [editCheckingMins, setEditCheckingMins] = useState<string>('');
+  const [editStartPage, setEditStartPage] = useState<string>('');
+  const [editEndPage, setEditEndPage] = useState<string>('');
+  const [editMcqCount, setEditMcqCount] = useState<string>('');
+  const [editErrors, setEditErrors] = useState<string>('');
+  const [editRetention, setEditRetention] = useState<number>(8);
+  const [editNotes, setEditNotes] = useState<string>('');
+  const [editFriction, setEditFriction] = useState<string>('');
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   // Scratchpad Full-Screen Zoom Modal State (defaults strictly to null/closed)
   const [zoomScratchpad, setZoomScratchpad] = useState<string | null>(null);
@@ -56,39 +89,63 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
     setIsInspectorClosing(false);
     setSelectedSession(null);
   });
+  useModalViewportGuard(Boolean(editingSession), () => setEditingSession(null));
   useModalViewportGuard(Boolean(zoomScratchpad), () => setZoomScratchpad(null));
   useModalViewportGuard(filterPopoverOpen, () => setFilterPopoverOpen(false));
 
+  // Reset progressive batch window whenever filters/sort change
   useEffect(() => {
+    setVisibleCount(BATCH_SIZE);
+  }, [searchQuery, selectedSubject, selectedType, selectedDate, sortOrder]);
+
+  useEffect(() => {
+    // When Archive receives live logs from App.tsx, avoid redundant 1000-doc reloads
+    if (hasPropLogs) {
+      setLoading(false);
+      return;
+    }
+
     let mounted = true;
 
-    const loadLogs = async () => {
+    const loadProgressiveLogs = async () => {
       setLoading(true);
       try {
-        const fetched = await getStudyLogs(1000);
-        if (mounted) {
-          setLogs(deduplicateLogs(fetched));
+        const recent = await getRecentStudyLogs(7, 150);
+        if (!mounted) return;
+        setLogs(deduplicateLogs(recent.logs));
+        setLoading(false);
+
+        if (recent.hasMore) {
+          let cursor = recent.lastDoc;
+          let hasMore = Boolean(cursor);
+          while (mounted && hasMore && cursor) {
+            await new Promise(resolve => setTimeout(resolve, 120));
+            if (!mounted) break;
+            const page = await getStudyLogsPage(40, cursor);
+            if (!mounted) break;
+            if (page.logs.length > 0) {
+              setLogs(prev => deduplicateLogs([...prev, ...page.logs]));
+            }
+            cursor = page.lastDoc;
+            hasMore = page.hasMore;
+          }
         }
       } catch (e) {
         console.error('Archive load error:', e);
-      } finally {
         if (mounted) setLoading(false);
       }
     };
 
-    // Load immediately
-    loadLogs();
+    loadProgressiveLogs();
 
-    // Re-fetch when user authentication status resolves or changes
     const unsubscribeAuth = onAuthStateChanged(auth, user => {
       if (user && mounted) {
-        loadLogs();
+        loadProgressiveLogs();
       }
     });
 
-    // Also reload if logs are updated elsewhere in the app
     const handleLogChange = () => {
-      if (mounted) loadLogs();
+      if (mounted) loadProgressiveLogs();
     };
     window.addEventListener('axion-log-created', handleLogChange);
     window.addEventListener('axion-log-updated', handleLogChange);
@@ -101,7 +158,7 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
       window.removeEventListener('axion-log-updated', handleLogChange);
       window.removeEventListener('axion-log-deleted', handleLogChange);
     };
-  }, []);
+  }, [hasPropLogs, setLogs]);
 
   const filteredLogs = useMemo(
     () =>
@@ -115,6 +172,27 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
       ),
     [logs, searchQuery, selectedSubject, selectedType, selectedDate, sortOrder]
   );
+
+  const visibleLogs = useMemo(
+    () => filteredLogs.slice(0, visibleCount),
+    [filteredLogs, visibleCount]
+  );
+
+  useEffect(() => {
+    if (visibleCount >= filteredLogs.length) return;
+    const target = loadMoreRef.current;
+    if (!target || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries[0]?.isIntersecting) {
+          setVisibleCount(prev => Math.min(filteredLogs.length, prev + BATCH_SIZE));
+        }
+      },
+      { rootMargin: '180px' }
+    );
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [visibleCount, filteredLogs.length]);
 
   const calendarDays = useMemo(
     () =>
@@ -199,6 +277,67 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
     }, 220);
   };
 
+  const openEditSessionModal = (log: LogItem, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    sound.playModalOpen();
+    setEditingSession(log);
+    setEditSubject(log.subject || subjects[0]?.id || 'phys');
+    setEditMode(log.sessionType || 'Study');
+    setEditDateKey(extractDateKeyFromLog(log));
+    setEditChapter(log.chapter || log.topic || '');
+    setEditTopic(log.topic || log.chapter || '');
+    setEditActiveMins(String(log.activeMins ?? log.studyMinutes ?? 0));
+    setEditPracticeMins(log.practiceMins ? String(log.practiceMins) : '');
+    setEditCheckingMins(log.checkingMins ? String(log.checkingMins) : '');
+    setEditStartPage(log.startPage !== undefined ? String(log.startPage) : '');
+    setEditEndPage(log.endPage !== undefined ? String(log.endPage) : '');
+    setEditMcqCount(log.mcqCount !== undefined ? String(log.mcqCount) : '');
+    setEditErrors(log.errors !== undefined && log.errors > 0 ? String(log.errors) : '');
+    setEditRetention(log.retentionScore || 8);
+    setEditNotes(log.notes || '');
+    setEditFriction(log.frictionAnalysis || '');
+  };
+
+  const handleSaveEditedSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingSession || isSavingEdit) return;
+    setIsSavingEdit(true);
+    try {
+      const updated = await editStudySession(
+        editingSession,
+        {
+          subject: editSubject,
+          sessionType: editMode,
+          dateKey: editDateKey,
+          chapter: editChapter,
+          topic: editTopic,
+          activeMins: Number(editActiveMins) || 0,
+          practiceMins: editPracticeMins ? Number(editPracticeMins) : undefined,
+          checkingMins: editCheckingMins ? Number(editCheckingMins) : undefined,
+          startPage: editStartPage ? Number(editStartPage) : undefined,
+          endPage: editEndPage ? Number(editEndPage) : undefined,
+          mcqCount: editMcqCount ? Number(editMcqCount) : undefined,
+          errors: editErrors ? Number(editErrors) : 0,
+          retentionScore: editMode === 'Exercise' ? undefined : editRetention,
+          notes: editNotes,
+          frictionAnalysis: editFriction
+        },
+        logs
+      );
+      setLogs(prev => deduplicateLogs(prev.map(l => (l.id === updated.id ? updated : l))));
+      if (selectedSession?.id === updated.id) {
+        setSelectedSession(updated);
+      }
+      sound.playLogSave();
+      setEditingSession(null);
+    } catch (err) {
+      console.error('Failed to save edited session:', err);
+      sound.playError();
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
   const monthLabel = calendarMonth.toLocaleDateString('en-US', {
     month: 'short',
     year: 'numeric'
@@ -215,11 +354,16 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
       {/* 1. OVERVIEW METRICS STRIP (Scrolls off naturally on phones; pinned on tablets/desktop) */}
       <section className={`shrink-0 axion-surface-l1 ${isMobile ? 'p-3' : isLandscape ? 'p-4 lg:p-5' : 'p-3.5'}`}>
         <div className={`flex items-center justify-between ${isMobile ? 'mb-2' : 'mb-3'}`}>
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 flex-wrap">
             <h2 className="text-sm sm:text-base font-bold tracking-tight ax-text">Overview</h2>
             <span className="text-[11px] sm:text-xs font-mono ax-accent-pill border px-2.5 py-0.5 sm:py-1 rounded-lg tabular-nums">
               {filteredLogs.length} Logged
             </span>
+            {loadingMoreHistory && (
+              <span className="text-[10px] font-mono ax-text-muted px-2 py-0.5 rounded-md ax-well-chip">
+                Loading older...
+              </span>
+            )}
           </div>
 
           {selectedDate && (
@@ -489,8 +633,9 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
               <p className="text-xs font-mono ax-text-muted">No sessions match active filters</p>
             </div>
           ) : (
-            <div className={`grid ${isLandscape ? 'grid-cols-2 gap-3.5' : 'grid-cols-1 gap-3'}`}>
-              {filteredLogs.map(log => {
+            <>
+              <div className={`grid ${isLandscape ? 'grid-cols-2 gap-3.5' : 'grid-cols-1 gap-3'}`}>
+                {visibleLogs.map(log => {
                 const subConfig = getSubjectConfig(log.subject);
                 const totalMins = getTotalStudyTime(log);
                 const dateLabel = log.timestamp
@@ -547,15 +692,31 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
                           </span>
                         </div>
 
-                        <button
-                          onClick={e => handleDeleteSession(log.id, e)}
-                          className={`ax-pressable rounded-lg ax-text-muted hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer flex items-center justify-center ${
-                            isMobile ? 'min-w-[44px] min-h-[44px] p-2.5' : 'p-1.5'
-                          }`}
-                          title="Delete Session"
-                        >
-                          <AxIcon name="delete" className="w-4 h-4" />
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={e => openEditSessionModal(log, e)}
+                            className={`ax-pressable rounded-lg ax-text-muted hover:ax-text hover:bg-white/5 cursor-pointer flex items-center justify-center ${
+                              isMobile ? 'min-w-[44px] min-h-[44px] p-2.5' : 'p-1.5'
+                            }`}
+                            title="Edit Session"
+                            aria-label="Edit Session"
+                          >
+                            <AxIcon name="edit" className="w-4 h-4" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={e => handleDeleteSession(log.id, e)}
+                            className={`ax-pressable rounded-lg ax-text-muted hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer flex items-center justify-center ${
+                              isMobile ? 'min-w-[44px] min-h-[44px] p-2.5' : 'p-1.5'
+                            }`}
+                            title="Delete Session"
+                            aria-label="Delete Session"
+                          >
+                            <AxIcon name="delete" className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
 
                       <h3 className="text-sm font-bold ax-text leading-snug">
@@ -621,7 +782,23 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
                   </div>
                 );
               })}
-            </div>
+              </div>
+
+              {visibleCount < filteredLogs.length && (
+                <div ref={loadMoreRef} className="mt-4 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sound.playClick();
+                      setVisibleCount(prev => Math.min(filteredLogs.length, prev + BATCH_SIZE));
+                    }}
+                    className="ax-pressable min-h-[44px] px-4 py-2 rounded-xl ax-well-chip border text-xs font-semibold ax-text cursor-pointer"
+                  >
+                    Load More Sessions ({filteredLogs.length - visibleCount} remaining)
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       </section>
@@ -739,15 +916,27 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
 
               {/* Pinned Action Footer */}
               <div className="shrink-0 px-5 py-4 border-t ax-border-subtle ax-header-glass flex items-center justify-between gap-2.5">
-                <button
-                  onClick={() => handleDeleteSession(selectedSession.id)}
-                  className="ax-pressable min-h-[44px] px-4 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-semibold ax-status-rose flex items-center gap-1.5 cursor-pointer"
-                >
-                  <AxIcon name="delete" className="w-4 h-4" />
-                  <span>Delete</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteSession(selectedSession.id)}
+                    className="ax-pressable min-h-[44px] px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-semibold ax-status-rose flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <AxIcon name="delete" className="w-4 h-4" />
+                    <span>Delete</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openEditSessionModal(selectedSession)}
+                    className="ax-pressable min-h-[44px] px-3.5 py-2 rounded-xl ax-well-chip hover:opacity-90 border text-xs font-semibold ax-text flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <AxIcon name="edit" className="w-4 h-4" />
+                    <span>Edit</span>
+                  </button>
+                </div>
 
                 <button
+                  type="button"
                   onClick={handleCloseInspector}
                   className="ax-pressable min-h-[44px] px-5 py-2 rounded-xl ax-accent-btn border font-bold text-xs cursor-pointer"
                 >
@@ -1036,6 +1225,322 @@ export default function Archive({ logs: propLogs, setLogs: propSetLogs }: Archiv
                 />
               </div>
             </div>
+          </div>,
+          document.body
+        )}
+
+      {/* 6. FULL-VIEWPORT LOCKED EDIT SESSION DRAWER */}
+      {editingSession &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="ax-locked-modal-backdrop z-[110] flex justify-end items-end sm:items-stretch">
+            <div
+              className="absolute inset-0"
+              onClick={() => {
+                sound.playModalClose();
+                setEditingSession(null);
+              }}
+            />
+            <form
+              onSubmit={handleSaveEditedSession}
+              onClick={e => e.stopPropagation()}
+              className="ax-locked-modal-sheet ax-modal-sheet-enter relative z-10 w-full sm:w-[460px] lg:w-[500px] ax-window rounded-none sm:rounded-l-[24px] border-l ax-border-glass ax-text"
+            >
+              {/* Pinned Header */}
+              <div className="shrink-0 px-5 py-4 border-b ax-border-subtle ax-header-glass flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AxIcon name="edit" className="w-4 h-4 ax-status-emerald" />
+                  <h3 className="text-base font-bold ax-text">Edit Session</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playModalClose();
+                    setEditingSession(null);
+                  }}
+                  className="ax-pressable min-w-[44px] min-h-[44px] w-11 h-11 sm:w-9 sm:h-9 sm:min-w-[36px] sm:min-h-[36px] rounded-xl ax-well-chip hover:opacity-90 flex items-center justify-center ax-text-secondary hover:opacity-100 cursor-pointer"
+                  aria-label="Close"
+                >
+                  <AxIcon name="close" className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Inner-Only Scrollable Edit Body */}
+              <div className="ax-locked-modal-body px-5 py-5 flex flex-col gap-4">
+                {/* Subject Pills */}
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                    Subject
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {subjects.map(s => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => {
+                          sound.playClick();
+                          setEditSubject(s.id);
+                        }}
+                        className={`ax-pressable min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer flex items-center gap-1.5 border ${
+                          editSubject === s.id
+                            ? 'ax-accent-btn font-bold'
+                            : 'ax-well-chip hover:opacity-90'
+                        }`}
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{
+                            backgroundColor:
+                              editSubject === s.id ? 'var(--accent-contrast)' : s.color
+                          }}
+                        />
+                        <span>{s.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Mode & Date */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Session Mode
+                    </span>
+                    <div className="grid grid-cols-3 gap-1">
+                      {SESSION_MODES.map(m => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => {
+                            sound.playClick();
+                            setEditMode(m);
+                          }}
+                          className={`ax-pressable min-h-[40px] px-2 py-1.5 rounded-xl text-xs font-semibold cursor-pointer text-center border ${
+                            editMode === m
+                              ? 'ax-accent-btn font-bold'
+                              : 'ax-well-chip hover:opacity-90'
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Date
+                    </span>
+                    <input
+                      type="date"
+                      required
+                      value={editDateKey}
+                      onChange={e => setEditDateKey(e.target.value)}
+                      className="ios-glass-input px-3 py-2 min-h-[40px] text-xs font-mono ax-text"
+                    />
+                  </label>
+                </div>
+
+                {/* Chapter & Topic */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Chapter
+                    </span>
+                    <input
+                      type="text"
+                      value={editChapter}
+                      onChange={e => setEditChapter(e.target.value)}
+                      placeholder="e.g. GOC"
+                      className="ios-glass-input px-3 py-2.5 min-h-[44px] text-xs ax-text"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Topic
+                    </span>
+                    <input
+                      type="text"
+                      required
+                      value={editTopic}
+                      onChange={e => setEditTopic(e.target.value)}
+                      placeholder="e.g. Introduction to Hybridization"
+                      className="ios-glass-input px-3 py-2.5 min-h-[44px] text-xs ax-text"
+                    />
+                  </label>
+                </div>
+
+                {/* Time Breakdown */}
+                <div className="grid grid-cols-3 gap-2.5">
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Active (m)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editActiveMins}
+                      onChange={e => setEditActiveMins(e.target.value)}
+                      className="ios-glass-input px-3 py-2 min-h-[42px] text-xs font-mono ax-text"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Practice (m)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editPracticeMins}
+                      onChange={e => setEditPracticeMins(e.target.value)}
+                      placeholder="0"
+                      className="ios-glass-input px-3 py-2 min-h-[42px] text-xs font-mono ax-text"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Check (m)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editCheckingMins}
+                      onChange={e => setEditCheckingMins(e.target.value)}
+                      placeholder="0"
+                      className="ios-glass-input px-3 py-2 min-h-[42px] text-xs font-mono ax-text"
+                    />
+                  </label>
+                </div>
+
+                {/* Pages & Questions */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Start Pg
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editStartPage}
+                      onChange={e => setEditStartPage(e.target.value)}
+                      placeholder="-"
+                      className="ios-glass-input px-3 py-2 min-h-[42px] text-xs font-mono ax-text"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      End Pg
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editEndPage}
+                      onChange={e => setEditEndPage(e.target.value)}
+                      placeholder="-"
+                      className="ios-glass-input px-3 py-2 min-h-[42px] text-xs font-mono ax-text"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      MCQs
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editMcqCount}
+                      onChange={e => setEditMcqCount(e.target.value)}
+                      placeholder="0"
+                      className="ios-glass-input px-3 py-2 min-h-[42px] text-xs font-mono ax-text"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                      Errors
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editErrors}
+                      onChange={e => setEditErrors(e.target.value)}
+                      placeholder="0"
+                      className="ios-glass-input px-3 py-2 min-h-[42px] text-xs font-mono ax-text"
+                    />
+                  </label>
+                </div>
+
+                {/* Retention Score (Study / Revise only) */}
+                {editMode !== 'Exercise' && (
+                  <div className="axion-surface-l2 p-3.5 rounded-[16px] flex flex-col gap-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                        Retention Score
+                      </span>
+                      <span className="text-xs font-mono font-bold ax-status-emerald tabular-nums">
+                        {editRetention} / 10
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={10}
+                      step={1}
+                      value={editRetention}
+                      onChange={e => setEditRetention(Number(e.target.value))}
+                      className="w-full accent-[var(--accent-primary)] cursor-pointer"
+                    />
+                  </div>
+                )}
+
+                {/* Notes & Friction */}
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                    Notes
+                  </span>
+                  <textarea
+                    rows={3}
+                    value={editNotes}
+                    onChange={e => setEditNotes(e.target.value)}
+                    placeholder="Key takeaways, formulas, or observations..."
+                    className="ios-glass-input px-3 py-2.5 text-xs ax-text resize-none"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-[10px] font-mono uppercase tracking-wider ax-text-muted">
+                    Friction / Mistakes
+                  </span>
+                  <textarea
+                    rows={2}
+                    value={editFriction}
+                    onChange={e => setEditFriction(e.target.value)}
+                    placeholder="Optional conceptual gaps or error notes..."
+                    className="ios-glass-input px-3 py-2.5 text-xs ax-text resize-none"
+                  />
+                </label>
+              </div>
+
+              {/* Pinned Action Footer */}
+              <div className="shrink-0 px-5 py-4 border-t ax-border-subtle ax-header-glass flex items-center justify-between gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playModalClose();
+                    setEditingSession(null);
+                  }}
+                  className="ax-pressable min-h-[44px] px-4 py-2 rounded-xl ax-well-chip hover:opacity-90 border text-xs font-semibold ax-text cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingEdit || !editTopic.trim()}
+                  className="ax-pressable min-h-[44px] px-6 py-2 rounded-xl ax-accent-btn border font-bold text-xs cursor-pointer disabled:opacity-50"
+                >
+                  {isSavingEdit ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
           </div>,
           document.body
         )}

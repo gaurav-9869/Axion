@@ -321,6 +321,171 @@ export async function extractPaletteFromWallpaper(
 }
 
 const PALETTE_STORAGE_KEY = 'axion_wallpaper_palette';
+const WALLPAPER_STORAGE_KEY = 'axion_custom_wallpaper';
+const WALLPAPER_LEGACY_KEY = 'custom_wallpaper_url';
+const WALLPAPER_SIG_KEY = 'axion_wallpaper_source_sig';
+export const WALLPAPER_MARKER_IDB = '__idb__';
+export const WALLPAPER_MARKER_LOCAL = '__local__';
+
+const IDB_NAME = 'axion_media_cache';
+const IDB_STORE = 'kv';
+const IDB_WALLPAPER_KEY = 'custom_wallpaper';
+
+let inMemoryCachedWallpaper: string | null = null;
+
+function isMarkerValue(val: string | null | undefined): boolean {
+  const clean = (val || '').trim();
+  return !clean || clean === WALLPAPER_MARKER_IDB || clean === WALLPAPER_MARKER_LOCAL;
+}
+
+export function computeWallpaperSignature(source: string): string {
+  const s = (source || '').trim();
+  if (!s) return '';
+  let hash = 2166136261;
+  const step = Math.max(1, Math.floor(s.length / 256));
+  for (let i = 0; i < s.length; i += step) {
+    hash ^= s.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${s.length}:${(hash >>> 0).toString(36)}:${s.slice(0, 32)}:${s.slice(-24)}`;
+}
+
+export function hasCachedPaletteForSource(source: string): boolean {
+  if (isMarkerValue(source)) return false;
+  try {
+    const sig = localStorage.getItem(WALLPAPER_SIG_KEY);
+    const rawPalette = localStorage.getItem(PALETTE_STORAGE_KEY);
+    if (!sig || !rawPalette) return false;
+    return sig === computeWallpaperSignature(source);
+  } catch {
+    return false;
+  }
+}
+
+export function saveWallpaperSourceSignature(source: string): void {
+  if (isMarkerValue(source)) return;
+  try {
+    localStorage.setItem(WALLPAPER_SIG_KEY, computeWallpaperSignature(source));
+  } catch {}
+}
+
+function openWallpaperDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise(resolve => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbGetWallpaper(): Promise<string> {
+  const db = await openWallpaperDb();
+  if (!db) return '';
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.get(IDB_WALLPAPER_KEY);
+      req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : '');
+      req.onerror = () => resolve('');
+    } catch {
+      resolve('');
+    }
+  });
+}
+
+async function idbSetWallpaper(val: string): Promise<void> {
+  const db = await openWallpaperDb();
+  if (!db) return;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      if (!val) {
+        store.delete(IDB_WALLPAPER_KEY);
+      } else {
+        store.put(val, IDB_WALLPAPER_KEY);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export function loadLocalWallpaperSync(): string {
+  if (inMemoryCachedWallpaper && !isMarkerValue(inMemoryCachedWallpaper)) {
+    return inMemoryCachedWallpaper;
+  }
+  try {
+    const raw =
+      localStorage.getItem(WALLPAPER_STORAGE_KEY) ||
+      localStorage.getItem(WALLPAPER_LEGACY_KEY) ||
+      '';
+    if (!isMarkerValue(raw)) {
+      inMemoryCachedWallpaper = raw;
+      return raw;
+    }
+  } catch {}
+  return '';
+}
+
+export async function loadLocalWallpaperAsync(): Promise<string> {
+  const syncVal = loadLocalWallpaperSync();
+  if (syncVal) return syncVal;
+  const fromIdb = await idbGetWallpaper();
+  if (fromIdb && !isMarkerValue(fromIdb)) {
+    inMemoryCachedWallpaper = fromIdb;
+    return fromIdb;
+  }
+  return '';
+}
+
+export async function saveLocalWallpaperCache(source: string): Promise<void> {
+  const cleanSource = (source || '').trim();
+  if (isMarkerValue(cleanSource)) return;
+  inMemoryCachedWallpaper = cleanSource;
+
+  const isCssFunction =
+    cleanSource.startsWith('url(') ||
+    cleanSource.startsWith('radial-gradient(') ||
+    cleanSource.startsWith('linear-gradient(');
+  const resolvedCss = isCssFunction ? cleanSource : `url("${cleanSource}")`;
+
+  // Large custom data URLs (>150KB) go to IndexedDB so localStorage quota isn't exhausted
+  if (cleanSource.length > 150000) {
+    try {
+      localStorage.setItem(WALLPAPER_STORAGE_KEY, WALLPAPER_MARKER_IDB);
+      localStorage.removeItem(WALLPAPER_LEGACY_KEY);
+    } catch {}
+    await idbSetWallpaper(cleanSource);
+    return;
+  }
+
+  try {
+    localStorage.setItem(WALLPAPER_STORAGE_KEY, cleanSource);
+    localStorage.setItem(WALLPAPER_LEGACY_KEY, resolvedCss);
+    idbSetWallpaper('').catch(() => {});
+  } catch {
+    // Fallback to IndexedDB on localStorage QuotaExceededError
+    try {
+      localStorage.setItem(WALLPAPER_STORAGE_KEY, WALLPAPER_MARKER_IDB);
+      localStorage.removeItem(WALLPAPER_LEGACY_KEY);
+    } catch {}
+    await idbSetWallpaper(cleanSource);
+  }
+}
 
 export function loadStoredWallpaperPalette(): WallpaperPalette {
   try {

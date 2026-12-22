@@ -1,5 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { UserSettings } from '../types';
+import {
+  loadLocalWallpaperSync,
+  loadLocalWallpaperAsync,
+  WALLPAPER_MARKER_IDB,
+  WALLPAPER_MARKER_LOCAL
+} from '../utils/wallpaperPalette';
 
 interface EnvironmentalCanvasProps {
   userSettings?: UserSettings;
@@ -9,7 +15,9 @@ interface EnvironmentalCanvasProps {
 
 function unwrapWallpaperSource(raw: string): string {
   const trimmed = (raw || '').trim();
-  if (!trimmed) return '';
+  if (!trimmed || trimmed === WALLPAPER_MARKER_IDB || trimmed === WALLPAPER_MARKER_LOCAL) {
+    return '';
+  }
   if (trimmed.startsWith('url(')) {
     return trimmed.replace(/^url\(["']?/, '').replace(/["']?\)$/, '').trim();
   }
@@ -21,7 +29,9 @@ export default function EnvironmentalCanvas({
   bgGlowEnabled,
   dimmed = false
 }: EnvironmentalCanvasProps) {
-  const [wallpaperSrc, setWallpaperSrc] = useState<string>('');
+  const [wallpaperSrc, setWallpaperSrc] = useState<string>(() =>
+    unwrapWallpaperSource(loadLocalWallpaperSync())
+  );
   const [localGlow, setLocalGlow] = useState<boolean>(() => {
     try {
       return localStorage.getItem('axion_bg_glow') === 'true';
@@ -31,13 +41,34 @@ export default function EnvironmentalCanvas({
   });
 
   useEffect(() => {
-    const syncWallpaper = () => {
+    let active = true;
+
+    const applyNextSource = (rawCandidate: string) => {
+      const unwrapped = unwrapWallpaperSource(rawCandidate);
+      if (!unwrapped) {
+        loadLocalWallpaperAsync()
+          .then(cached => {
+            if (!active || !cached) return;
+            const next = unwrapWallpaperSource(cached);
+            setWallpaperSrc(prev => (prev === next ? prev : next));
+          })
+          .catch(() => {});
+        return;
+      }
+      setWallpaperSrc(prev => (prev === unwrapped ? prev : unwrapped));
+    };
+
+    const syncWallpaper = (e?: Event) => {
+      const eventDetail =
+        e && 'detail' in e && typeof (e as CustomEvent).detail === 'string'
+          ? (e as CustomEvent<string>).detail
+          : '';
       const candidate =
+        eventDetail ||
+        loadLocalWallpaperSync() ||
         userSettings?.customWallpaper ||
-        localStorage.getItem('axion_custom_wallpaper') ||
-        localStorage.getItem('custom_wallpaper_url') ||
         '';
-      setWallpaperSrc(unwrapWallpaperSource(candidate));
+      applyNextSource(candidate);
 
       const glowPref = localStorage.getItem('axion_bg_glow');
       if (glowPref !== null) {
@@ -49,6 +80,7 @@ export default function EnvironmentalCanvas({
     window.addEventListener('axion-wallpaper-change', syncWallpaper);
     window.addEventListener('storage', syncWallpaper);
     return () => {
+      active = false;
       window.removeEventListener('axion-wallpaper-change', syncWallpaper);
       window.removeEventListener('storage', syncWallpaper);
     };

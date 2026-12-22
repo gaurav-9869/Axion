@@ -10,8 +10,11 @@ import {
   where, 
   orderBy, 
   limit as limitQuery, 
+  startAfter,
   writeBatch,
-  deleteDoc
+  deleteDoc,
+  QueryDocumentSnapshot,
+  DocumentData
 } from '../firebase';
 import { 
   LogItem, 
@@ -25,6 +28,67 @@ import {
 } from '../types';
 import { sound } from '../utils/sound';
 import { nanoid } from 'nanoid';
+import {
+  saveLocalWallpaperCache,
+  loadLocalWallpaperSync,
+  WALLPAPER_MARKER_LOCAL,
+  WALLPAPER_MARKER_IDB
+} from '../utils/wallpaperPalette';
+
+const RECENT_LOGS_CACHE_KEY = 'axion_recent_logs_cache_v1';
+
+export function getCachedDailyPlanSync(date: string): PlanItem[] {
+  try {
+    const localStr = localStorage.getItem(`axion_plan_${date}`) || localStorage.getItem(`pcbm_plan_${date}`);
+    if (localStr) {
+      const parsed = JSON.parse(localStr);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {}
+  return [];
+}
+
+export function cacheDailyPlanLocally(date: string, plan: PlanItem[]): void {
+  try {
+    localStorage.setItem(`axion_plan_${date}`, JSON.stringify(plan));
+  } catch {}
+}
+
+export function getCachedRecentLogsSync(): LogItem[] {
+  try {
+    const str = localStorage.getItem(RECENT_LOGS_CACHE_KEY);
+    if (str) {
+      const parsed = JSON.parse(str);
+      if (Array.isArray(parsed)) return deduplicateLogs(parsed);
+    }
+    const fallbackStr = localStorage.getItem('axion_local_logs');
+    if (fallbackStr) {
+      const parsed = JSON.parse(fallbackStr);
+      if (Array.isArray(parsed)) return deduplicateLogs(parsed).slice(0, 60);
+    }
+  } catch {}
+  return [];
+}
+
+export function cacheRecentLogsLocally(logs: LogItem[]): void {
+  try {
+    // Strip any large inline scratchpad images in quick boot cache so localStorage stays fast & tiny
+    const compact = deduplicateLogs(logs)
+      .slice(0, 60)
+      .map(l => (l.scratchpadImage && l.scratchpadImage.length > 4000 ? { ...l, scratchpadImage: undefined } : l));
+    localStorage.setItem(RECENT_LOGS_CACHE_KEY, JSON.stringify(compact));
+  } catch {}
+}
+
+export function getCachedUserSettingsSync(): UserSettings | null {
+  try {
+    const raw = localStorage.getItem('pcbm_settings');
+    if (raw) {
+      return JSON.parse(raw) as UserSettings;
+    }
+  } catch {}
+  return null;
+}
 
 // Enum and interface from firebase-integration skill
 export enum OperationType {
@@ -194,6 +258,122 @@ export async function saveStudyLogsBatch(logs: LogItem[]): Promise<void> {
   }
 }
 
+export interface StudyLogsPageResult {
+  logs: LogItem[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  nextLocalOffset?: number;
+  hasMore: boolean;
+}
+
+/**
+ * Phase 1 priority fetch: retrieves only logs from the last `days` days (default 7 days)
+ * so Tasks + Recent Archive render immediately without downloading all history at boot.
+ */
+export async function getRecentStudyLogs(days = 7, maxCount = 150): Promise<StudyLogsPageResult> {
+  const cutoffMs = Date.now() - Math.max(1, days) * 24 * 60 * 60 * 1000;
+
+  if (auth.currentUser) {
+    const uid = auth.currentUser.uid;
+    try {
+      const q = query(
+        collection(db, 'users', uid, 'logs'),
+        where('timestamp', '>=', cutoffMs),
+        orderBy('timestamp', 'desc'),
+        limitQuery(maxCount)
+      );
+      const snap = await getDocs(q);
+      const rawLogs = snap.docs.map(d => ({ ...(d.data() as LogItem), id: d.id }));
+      const deduped = deduplicateLogs(rawLogs);
+      if (deduped.length > 0) {
+        cacheRecentLogsLocally(deduped);
+      }
+      const lastDoc = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+      return {
+        logs: deduped,
+        lastDoc,
+        hasMore: true
+      };
+    } catch (error) {
+      console.warn('getRecentStudyLogs range query notice, falling back to first page:', error);
+      return getStudyLogsPage(40, null);
+    }
+  }
+
+  try {
+    const localStr = localStorage.getItem('axion_local_logs');
+    if (localStr) {
+      const all = deduplicateLogs(JSON.parse(localStr) || []);
+      const recent = all.filter(l => (l.timestamp || 0) >= cutoffMs).slice(0, maxCount);
+      const olderCount = all.length - recent.length;
+      cacheRecentLogsLocally(recent);
+      return {
+        logs: recent,
+        lastDoc: null,
+        nextLocalOffset: recent.length,
+        hasMore: olderCount > 0
+      };
+    }
+  } catch {}
+
+  return { logs: [], lastDoc: null, hasMore: false };
+}
+
+/**
+ * Phase 2 cursor-paginated chunk fetch: loads historical logs in batches of `batchSize`
+ * after `cursorDoc` without re-reading already loaded recent logs.
+ */
+export async function getStudyLogsPage(
+  batchSize = 40,
+  cursorDoc?: QueryDocumentSnapshot<DocumentData> | null,
+  localOffset = 0
+): Promise<StudyLogsPageResult> {
+  if (auth.currentUser) {
+    const uid = auth.currentUser.uid;
+    try {
+      const q = cursorDoc
+        ? query(
+            collection(db, 'users', uid, 'logs'),
+            orderBy('timestamp', 'desc'),
+            startAfter(cursorDoc),
+            limitQuery(batchSize)
+          )
+        : query(
+            collection(db, 'users', uid, 'logs'),
+            orderBy('timestamp', 'desc'),
+            limitQuery(batchSize)
+          );
+      const snap = await getDocs(q);
+      const rawLogs = snap.docs.map(d => ({ ...(d.data() as LogItem), id: d.id }));
+      const lastDoc = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+      return {
+        logs: deduplicateLogs(rawLogs),
+        lastDoc,
+        hasMore: snap.docs.length >= batchSize
+      };
+    } catch (error) {
+      console.warn('getStudyLogsPage query failed:', error);
+      return { logs: [], lastDoc: null, hasMore: false };
+    }
+  }
+
+  try {
+    const localStr = localStorage.getItem('axion_local_logs');
+    if (localStr) {
+      const all = deduplicateLogs(JSON.parse(localStr) || []);
+      const slice = all.slice(localOffset, localOffset + batchSize);
+      const nextOffset = localOffset + slice.length;
+      return {
+        logs: slice,
+        lastDoc: null,
+        nextLocalOffset: nextOffset,
+        hasMore: nextOffset < all.length
+      };
+    }
+  } catch {}
+
+  return { logs: [], lastDoc: null, hasMore: false };
+}
+
 export async function getStudyLogs(limitCount = 200): Promise<LogItem[]> {
   // Query Firestore first if user is active
   if (auth.currentUser) {
@@ -305,6 +485,7 @@ export async function deleteStudyLog(logId: string): Promise<void> {
 }
 
 export async function saveDailyPlan(date: string, plan: PlanItem[]): Promise<void> {
+  cacheDailyPlanLocally(date, plan);
   if (auth.currentUser) {
     const uid = auth.currentUser.uid;
     const path = `users/${uid}/plans/${date}`;
@@ -318,10 +499,6 @@ export async function saveDailyPlan(date: string, plan: PlanItem[]): Promise<voi
         console.warn("Handled Firestore write exception in saveDailyPlan:", errInfo);
       }
     }
-  } else {
-    try {
-      localStorage.setItem(`axion_plan_${date}`, JSON.stringify(plan));
-    } catch {}
   }
 }
 
@@ -381,7 +558,9 @@ export async function getDailyPlan(date: string): Promise<PlanItem[]> {
         const data = snap.data();
         if (Array.isArray(data.plan)) {
           data.plan.forEach((p: PlanItem) => p.id && planMap.set(p.id, p));
-          return Array.from(planMap.values());
+          const resolved = Array.from(planMap.values());
+          cacheDailyPlanLocally(date, resolved);
+          return resolved;
         }
       }
     } catch (error) {
@@ -527,20 +706,33 @@ export async function deleteShortcut(shortcutId: string): Promise<void> {
 }
 
 export async function saveUserSettings(settings: UserSettings): Promise<void> {
-  // 1. Save locally
+  const rawWallpaper = (settings.customWallpaper || '').trim();
+  const isInlineImageData = rawWallpaper.startsWith('data:image/');
+
+  // Always cache large inline wallpapers in IndexedDB/local cache and keep Firestore/localStorage lightweight
+  if (rawWallpaper && rawWallpaper !== WALLPAPER_MARKER_LOCAL && rawWallpaper !== WALLPAPER_MARKER_IDB) {
+    await saveLocalWallpaperCache(rawWallpaper);
+  }
+
+  const compactSettings: UserSettings = {
+    ...settings,
+    customWallpaper: isInlineImageData ? WALLPAPER_MARKER_LOCAL : settings.customWallpaper
+  };
+
+  // 1. Save compact settings locally (no quota overflow from large data URLs)
   try {
-    localStorage.setItem('pcbm_settings', JSON.stringify(settings));
+    localStorage.setItem('pcbm_settings', JSON.stringify(compactSettings));
   } catch (err) {
     console.error("Local saveUserSettings failed:", err);
   }
 
-  // 2. Save to Firestore
+  // 2. Save compact settings to Firestore (never upload multi-MB base64 wallpapers to Firestore)
   if (auth.currentUser) {
     const uid = auth.currentUser.uid;
     const path = `users/${uid}/settings/default`;
     try {
       const docRef = doc(db, 'users', uid, 'settings', 'default');
-      await setDoc(docRef, cleanUndefined({ ...settings, updatedAt: Date.now() }), { merge: true });
+      await setDoc(docRef, cleanUndefined({ ...compactSettings, updatedAt: Date.now() }), { merge: true });
     } catch (error) {
       try {
         handleFirestoreError(error, OperationType.WRITE, path);
@@ -555,12 +747,37 @@ export async function getUserSettings(): Promise<UserSettings | null> {
   // 1. Try Firestore first
   if (auth.currentUser) {
     const uid = auth.currentUser.uid;
-    const path = `users/${uid}/settings/default`;
     try {
       const docRef = doc(db, 'users', uid, 'settings', 'default');
       const snap = await getDoc(docRef);
       if (snap.exists()) {
-        return snap.data() as UserSettings;
+        const cloudData = snap.data() as UserSettings;
+        const localCachedWallpaper = loadLocalWallpaperSync();
+        const cloudWp = (cloudData.customWallpaper || '').trim();
+        const resolvedWallpaper =
+          cloudWp && cloudWp !== WALLPAPER_MARKER_LOCAL && cloudWp !== WALLPAPER_MARKER_IDB
+            ? cloudWp
+            : localCachedWallpaper || cloudData.customWallpaper;
+
+        if (cloudWp && cloudWp !== WALLPAPER_MARKER_LOCAL && cloudWp !== WALLPAPER_MARKER_IDB) {
+          saveLocalWallpaperCache(cloudWp).catch(() => {});
+        }
+
+        const merged: UserSettings = {
+          ...cloudData,
+          customWallpaper: resolvedWallpaper
+        };
+        try {
+          const compact = {
+            ...merged,
+            customWallpaper:
+              resolvedWallpaper && resolvedWallpaper.startsWith('data:image/')
+                ? WALLPAPER_MARKER_LOCAL
+                : resolvedWallpaper
+          };
+          localStorage.setItem('pcbm_settings', JSON.stringify(compact));
+        } catch {}
+        return merged;
       }
     } catch (error) {
       console.warn("Firestore getUserSettings fetch failed, falling back:", error);
@@ -569,7 +786,17 @@ export async function getUserSettings(): Promise<UserSettings | null> {
 
   // 2. Local fallback
   const localStr = localStorage.getItem('pcbm_settings');
-  try { return localStr ? JSON.parse(localStr) : null; } catch { return null; }
+  try {
+    if (!localStr) return null;
+    const parsed = JSON.parse(localStr) as UserSettings;
+    const localCachedWallpaper = loadLocalWallpaperSync();
+    if (localCachedWallpaper && (!parsed.customWallpaper || parsed.customWallpaper === WALLPAPER_MARKER_LOCAL || parsed.customWallpaper === WALLPAPER_MARKER_IDB)) {
+      parsed.customWallpaper = localCachedWallpaper;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 export interface ChatMessage {

@@ -1,6 +1,6 @@
 import { audioManager } from "./lib/audio";
 import { ensureValidToken } from './lib/auth';
-import React, { useState, useEffect, useLayoutEffect, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { PlanItem, LogItem, UserSettings, getLocalDateString, getTotalStudyTime, deduplicateLogs } from './types';
 import {
@@ -26,13 +26,18 @@ import { auth, onAuthStateChanged } from './firebase';
 import { 
   getDailyPlan, 
   saveDailyPlan, 
-  getStudyLogs, 
+  getRecentStudyLogs,
+  getStudyLogsPage,
   saveStudyLogsBatch,
   getUserSettings, 
   saveUserSettings, 
   migrateLocalStorageToFirestore,
   migrateLocalLogsToFirestore,
-  getSubjectPreferences
+  getSubjectPreferences,
+  getCachedDailyPlanSync,
+  getCachedRecentLogsSync,
+  getCachedUserSettingsSync,
+  cacheRecentLogsLocally
 } from './services/dbService';
 import { syncDailyMasterBlocksToCalendar } from './services/calendarService';
 import { useSubjects } from './context/SubjectContext';
@@ -41,7 +46,12 @@ import { fetchRevisionPolicyFromFirestore } from './services/settingsService';
 import {
   applyWallpaperPaletteToCSS,
   loadStoredWallpaperPalette,
-  extractPaletteFromWallpaper
+  extractPaletteFromWallpaper,
+  hasCachedPaletteForSource,
+  saveWallpaperSourceSignature,
+  loadLocalWallpaperSync,
+  loadLocalWallpaperAsync,
+  saveLocalWallpaperCache
 } from './utils/wallpaperPalette';
 
 interface AnimatedCounterProps {
@@ -90,25 +100,52 @@ export default function App() {
   const [currentTab, setCurrentTab] = useState('command');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [activeDate] = useState(() => getLocalDateString(0));
-  const [morningPlan, setMorningPlan] = useState<PlanItem[]>([]);
-  const [loggedSessions, setLoggedSessions] = useState<LogItem[]>([]);
-  const [userSettings, setUserSettings] = useState<UserSettings>(() => ({
-    name: '',
-    className: '',
-    activeSubjects: subjects.map(s => s.id),
-    subjectGoals: {},
-    subjectPageTotals: {},
-    uiSounds: localStorage.getItem('axion_ui_sounds') !== 'false',
-    soundVolume: (() => {
-      const raw = localStorage.getItem('axion_sound_volume');
-      const parsed = raw !== null ? Number(raw) : 0.45;
-      return Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0.45;
-    })()
-  }));
+  const [morningPlan, setMorningPlan] = useState<PlanItem[]>(() =>
+    getCachedDailyPlanSync(getLocalDateString(0))
+  );
+  const [loggedSessions, setLoggedSessions] = useState<LogItem[]>(() =>
+    getCachedRecentLogsSync()
+  );
+  const [userSettings, setUserSettings] = useState<UserSettings>(() => {
+    const cached = getCachedUserSettingsSync();
+    const localWp = loadLocalWallpaperSync();
+    const rawVol = localStorage.getItem('axion_sound_volume');
+    const parsedVol = rawVol !== null ? Number(rawVol) : 0.45;
+    const defaultVol = Number.isFinite(parsedVol) ? Math.max(0, Math.min(1, parsedVol)) : 0.45;
+    return {
+      name: cached?.name || '',
+      className: cached?.className || '',
+      activeSubjects:
+        Array.isArray(cached?.activeSubjects) && cached.activeSubjects.length > 0
+          ? cached.activeSubjects
+          : subjects.map(s => s.id),
+      subjectGoals: cached?.subjectGoals || {},
+      subjectPageTotals: cached?.subjectPageTotals || {},
+      uiSounds:
+        cached?.uiSounds !== undefined
+          ? cached.uiSounds
+          : localStorage.getItem('axion_ui_sounds') !== 'false',
+      soundVolume:
+        typeof cached?.soundVolume === 'number' && Number.isFinite(cached.soundVolume)
+          ? Math.max(0, Math.min(1, cached.soundVolume))
+          : defaultVol,
+      customWallpaper: localWp || cached?.customWallpaper,
+      wallpaperColor: cached?.wallpaperColor,
+      surfaceMode: cached?.surfaceMode,
+      glassBlur: cached?.glassBlur,
+      panelAlpha: cached?.panelAlpha,
+      bgBrightness: cached?.bgBrightness,
+      bgGlowEnabled: cached?.bgGlowEnabled
+    };
+  });
 
   const [isLoaded, setIsLoaded] = useState(false);
+  const [isLoadingHistoryChunks, setIsLoadingHistoryChunks] = useState(false);
   const [profileImg, setProfileImg] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<any>(null);
+
+  const lastSyncedPlanJsonRef = useRef<string>('');
+  const lastSyncedSettingsJsonRef = useRef<string>('');
 
   // Core Visual Engine States
   const [surfaceMode, setSurfaceMode] = useState<'dark' | 'light'>('dark');
@@ -142,10 +179,7 @@ export default function App() {
   }, [userSettings.uiSounds, userSettings.soundVolume]);
 
   useLayoutEffect(() => {
-    const customUrl =
-      localStorage.getItem('axion_custom_wallpaper') ||
-      localStorage.getItem('custom_wallpaper_url') ||
-      '';
+    const customUrl = loadLocalWallpaperSync();
     const savedMode = localStorage.getItem('axion_surface_mode') === 'light' ? 'light' : 'dark';
     const savedBlurRaw = localStorage.getItem('ios_glass_blur');
     const savedPanelRaw = localStorage.getItem('ios_panel_opacity');
@@ -172,28 +206,50 @@ export default function App() {
     root.style.setProperty('--panel-alpha', String(initAlpha));
     root.style.setProperty('--bg-brightness', `${initBrightness}%`);
 
-    if (customUrl) {
+    const applyCssWallpaper = (src: string) => {
+      if (!src) return;
       root.style.setProperty(
         '--wallpaper-url',
-        customUrl.startsWith('url(') ||
-          customUrl.startsWith('radial-gradient') ||
-          customUrl.startsWith('linear-gradient')
-          ? customUrl
-          : `url("${customUrl}")`
+        src.startsWith('url(') ||
+          src.startsWith('radial-gradient') ||
+          src.startsWith('linear-gradient')
+          ? src
+          : `url("${src}")`
       );
+    };
+
+    const storedPalette = loadStoredWallpaperPalette();
+    applyWallpaperPaletteToCSS(storedPalette);
+
+    if (customUrl) {
+      applyCssWallpaper(customUrl);
+      if (!hasCachedPaletteForSource(customUrl)) {
+        extractPaletteFromWallpaper(customUrl, storedPalette.primary)
+          .then(palette => {
+            applyWallpaperPaletteToCSS(palette);
+            saveWallpaperSourceSignature(customUrl);
+          })
+          .catch(() => {});
+      }
     } else {
       root.style.setProperty(
         '--wallpaper-url',
         'radial-gradient(circle at 20% 20%, rgba(16, 185, 129, 0.22) 0%, rgba(14, 116, 144, 0.14) 35%, #060a12 85%)'
       );
-    }
-
-    const storedPalette = loadStoredWallpaperPalette();
-    applyWallpaperPaletteToCSS(storedPalette);
-
-    if (customUrl && !localStorage.getItem('axion_wallpaper_palette')) {
-      extractPaletteFromWallpaper(customUrl, storedPalette.primary)
-        .then(applyWallpaperPaletteToCSS)
+      // Resolve any large custom wallpaper stored locally in IndexedDB
+      loadLocalWallpaperAsync()
+        .then(idbWallpaper => {
+          if (!idbWallpaper) return;
+          applyCssWallpaper(idbWallpaper);
+          if (!hasCachedPaletteForSource(idbWallpaper)) {
+            extractPaletteFromWallpaper(idbWallpaper, storedPalette.primary)
+              .then(palette => {
+                applyWallpaperPaletteToCSS(palette);
+                saveWallpaperSourceSignature(idbWallpaper);
+              })
+              .catch(() => {});
+          }
+        })
         .catch(() => {});
     }
   }, []);
@@ -331,6 +387,59 @@ export default function App() {
 
     let isCancelled = false;
     setIsLoaded(false);
+    setIsLoadingHistoryChunks(false);
+
+    const mergeDueRevisionsIntoPlan = (basePlan: PlanItem[], logsPool: LogItem[]): PlanItem[] => {
+      try {
+        const recommendations = generateAdaptiveRecommendations(logsPool, activeDate);
+        const dueTodayRecs = recommendations.filter(
+          r => r.urgency === 'due_today' || r.targetReviewDate === activeDate
+        );
+
+        let added: PlanItem[] | null = null;
+        dueTodayRecs.forEach(rec => {
+          const listToCheck = added || basePlan;
+          const alreadyInPlan = listToCheck.some(
+            p =>
+              p.subject === rec.subject &&
+              p.topic.toLowerCase() === rec.topic.toLowerCase() &&
+              p.sessionType === 'Revise'
+          );
+
+          if (!alreadyInPlan) {
+            const isAlreadyLoggedToday = logsPool.some(l => {
+              const isToday = l.timestamp
+                ? getLocalDateString(0, new Date(l.timestamp)) === activeDate
+                : l.nextReviewDate === activeDate;
+              return (
+                isToday &&
+                l.sessionType === 'Revise' &&
+                l.subject === rec.subject &&
+                l.topic.toLowerCase() === rec.topic.toLowerCase()
+              );
+            });
+
+            if (!added) added = [...basePlan];
+            added.push({
+              id: `sched-rev-${nanoid(8)}`,
+              timestamp: Date.now(),
+              subject: rec.subject as any,
+              topic: rec.topic,
+              chapter: rec.chapter,
+              sessionType: 'Revise',
+              targetMins: rec.retentionBand === 'Very Weak' || rec.retentionBand === 'Weak' ? 45 : 30,
+              status: isAlreadyLoggedToday ? 'completed' : 'pending',
+              isScheduledRevision: true
+            });
+          }
+        });
+
+        return added || basePlan;
+      } catch (err) {
+        console.warn("Error calculating today's scheduled revisions:", err);
+        return basePlan;
+      }
+    };
 
     async function initializeData() {
       try {
@@ -344,98 +453,67 @@ export default function App() {
           setProfileImg(currentUser.photoURL);
         }
 
-        try {
-          await getSubjectPreferences();
-        } catch (err) {
-          console.warn("getSubjectPreferences failed during hydration:", err);
-        }
-
-        let settings = null;
-        try {
-          settings = await getUserSettings();
-        } catch (err) {
-          console.warn("getUserSettings failed during hydration, falling back to local:", err);
-        }
-
-        try {
-          await fetchRevisionPolicyFromFirestore();
-        } catch (err) {
-          console.warn("fetchRevisionPolicyFromFirestore failed during hydration:", err);
-        }
-
-        let plan: PlanItem[] = [];
-        try {
-          plan = await getDailyPlan(activeDate);
-        } catch (err) {
-          console.warn("getDailyPlan failed during hydration, falling back to local:", err);
-        }
-
-        let allLogs: LogItem[] = [];
-        try {
-          allLogs = await getStudyLogs(1000);
-        } catch (err) {
-          console.warn("getStudyLogs failed during hydration, falling back to local:", err);
-        }
+        // PHASE 1: Load Preferences, Settings, Policy, Today's Tasks, and Last 7 Days in parallel
+        const [, settingsRes, , planRes, recentLogsRes] = await Promise.allSettled([
+          getSubjectPreferences(),
+          getUserSettings(),
+          fetchRevisionPolicyFromFirestore(),
+          getDailyPlan(activeDate),
+          getRecentStudyLogs(7, 150)
+        ]);
 
         if (isCancelled) return;
 
-        try {
-          const recommendations = generateAdaptiveRecommendations(allLogs, activeDate);
-          const dueTodayRecs = recommendations.filter(
-            r => r.urgency === 'due_today' || r.targetReviewDate === activeDate
-          );
+        const settings = settingsRes.status === 'fulfilled' ? settingsRes.value : null;
+        const basePlan: PlanItem[] = planRes.status === 'fulfilled' ? planRes.value : [];
+        const recentPage =
+          recentLogsRes.status === 'fulfilled'
+            ? recentLogsRes.value
+            : { logs: [], lastDoc: null, hasMore: false };
 
-          dueTodayRecs.forEach(rec => {
-            const alreadyInPlan = plan.some(
-              p => p.subject === rec.subject &&
-                   p.topic.toLowerCase() === rec.topic.toLowerCase() &&
-                   p.sessionType === 'Revise'
-            );
-
-            if (!alreadyInPlan) {
-              const isAlreadyLoggedToday = allLogs.some(l => {
-                const isToday = l.timestamp 
-                  ? getLocalDateString(0, new Date(l.timestamp)) === activeDate 
-                  : l.nextReviewDate === activeDate;
-                return isToday && l.sessionType === 'Revise' && l.subject === rec.subject && l.topic.toLowerCase() === rec.topic.toLowerCase();
-              });
-
-              plan.push({
-                id: `sched-rev-${nanoid(8)}`,
-                timestamp: Date.now(),
-                subject: rec.subject as any,
-                topic: rec.topic,
-                chapter: rec.chapter,
-                sessionType: 'Revise',
-                targetMins: rec.retentionBand === 'Very Weak' || rec.retentionBand === 'Weak' ? 45 : 30,
-                status: isAlreadyLoggedToday ? 'completed' : 'pending',
-                isScheduledRevision: true
-              });
-            }
-          });
-        } catch (err) {
-          console.warn("Error calculating today's scheduled revisions:", err);
+        let accumulatedLogs = deduplicateLogs(recentPage.logs);
+        if (accumulatedLogs.length > 0) {
+          cacheRecentLogsLocally(accumulatedLogs);
         }
 
+        const initialPlan = mergeDueRevisionsIntoPlan([...basePlan], accumulatedLogs);
+
         if (settings) {
-          setUserSettings({
+          let resolvedWallpaper =
+            loadLocalWallpaperSync() || settings.customWallpaper || '';
+          if (!resolvedWallpaper) {
+            resolvedWallpaper = await loadLocalWallpaperAsync().catch(() => '');
+          }
+          if (isCancelled) return;
+
+          const hydratedSettings: UserSettings = {
             name: settings.name || '',
             className: settings.className || '',
-            activeSubjects: Array.isArray(settings.activeSubjects) && settings.activeSubjects.length > 0 ? settings.activeSubjects : subjects.map(s => s.id),
+            activeSubjects:
+              Array.isArray(settings.activeSubjects) && settings.activeSubjects.length > 0
+                ? settings.activeSubjects
+                : subjects.map(s => s.id),
             subjectGoals: settings.subjectGoals || {},
             subjectPageTotals: settings.subjectPageTotals || {},
-            uiSounds: settings.uiSounds !== undefined ? settings.uiSounds : (localStorage.getItem('axion_ui_sounds') !== 'false'),
-            soundVolume: typeof settings.soundVolume === 'number' && Number.isFinite(settings.soundVolume)
-              ? Math.max(0, Math.min(1, settings.soundVolume))
-              : audioManager.volume,
-            customWallpaper: settings.customWallpaper,
+            uiSounds:
+              settings.uiSounds !== undefined
+                ? settings.uiSounds
+                : localStorage.getItem('axion_ui_sounds') !== 'false',
+            soundVolume:
+              typeof settings.soundVolume === 'number' && Number.isFinite(settings.soundVolume)
+                ? Math.max(0, Math.min(1, settings.soundVolume))
+                : audioManager.volume,
+            customWallpaper: resolvedWallpaper || settings.customWallpaper,
             wallpaperColor: settings.wallpaperColor,
             surfaceMode: settings.surfaceMode,
             glassBlur: settings.glassBlur,
             panelAlpha: settings.panelAlpha,
             bgBrightness: settings.bgBrightness,
             bgGlowEnabled: settings.bgGlowEnabled
-          });
+          };
+
+          lastSyncedSettingsJsonRef.current = JSON.stringify(hydratedSettings);
+          setUserSettings(hydratedSettings);
 
           if (settings.surfaceMode === 'light' || settings.surfaceMode === 'dark') {
             setSurfaceMode(settings.surfaceMode);
@@ -452,20 +530,66 @@ export default function App() {
           if (typeof settings.bgGlowEnabled === 'boolean') {
             setBgGlowEnabled(settings.bgGlowEnabled);
           }
-          if (settings.customWallpaper) {
-            extractPaletteFromWallpaper(settings.customWallpaper, settings.wallpaperColor)
-              .then(applyWallpaperPaletteToCSS)
-              .catch(() => {});
+          if (
+            resolvedWallpaper &&
+            resolvedWallpaper !== '__local__' &&
+            resolvedWallpaper !== '__idb__'
+          ) {
+            saveLocalWallpaperCache(resolvedWallpaper).catch(() => {});
+            if (!hasCachedPaletteForSource(resolvedWallpaper)) {
+              extractPaletteFromWallpaper(resolvedWallpaper, settings.wallpaperColor)
+                .then(palette => {
+                  applyWallpaperPaletteToCSS(palette);
+                  saveWallpaperSourceSignature(resolvedWallpaper);
+                })
+                .catch(() => {});
+            }
           }
         }
 
-        setMorningPlan(plan);
-        setLoggedSessions(deduplicateLogs(allLogs));
+        lastSyncedPlanJsonRef.current = JSON.stringify(initialPlan);
+        setMorningPlan(initialPlan);
+        if (accumulatedLogs.length > 0 || !recentPage.hasMore) {
+          setLoggedSessions(accumulatedLogs);
+        }
+        setIsLoaded(true);
+
+        // PHASE 2: Stream older historical logs in background chunks (40 per batch)
+        if (recentPage.hasMore) {
+          setIsLoadingHistoryChunks(true);
+          let cursor = recentPage.lastDoc;
+          let localOffset = recentPage.nextLocalOffset || 0;
+          let hasMore = true;
+
+          while (!isCancelled && hasMore) {
+            await new Promise(resolve => setTimeout(resolve, 150));
+            if (isCancelled) break;
+
+            const page = await getStudyLogsPage(40, cursor, localOffset);
+            if (isCancelled) break;
+
+            if (page.logs.length > 0) {
+              accumulatedLogs = deduplicateLogs([...accumulatedLogs, ...page.logs]);
+              setLoggedSessions(prev => deduplicateLogs([...prev, ...page.logs]));
+              setMorningPlan(prev => mergeDueRevisionsIntoPlan(prev, accumulatedLogs));
+            } else if (accumulatedLogs.length === 0) {
+              setLoggedSessions([]);
+            }
+
+            cursor = page.lastDoc;
+            localOffset = page.nextLocalOffset || localOffset + page.logs.length;
+            hasMore = page.hasMore;
+          }
+
+          if (!isCancelled) {
+            setIsLoadingHistoryChunks(false);
+          }
+        }
       } catch (e) {
         console.error("Data load error:", e);
-      } finally {
         if (!isCancelled) {
           setIsLoaded(true);
+          setIsLoadingHistoryChunks(false);
         }
       }
     }
@@ -479,21 +603,34 @@ export default function App() {
   useEffect(() => {
     if (!isLoaded) return;
 
+    const planJson = JSON.stringify(morningPlan);
+    const settingsJson = JSON.stringify(userSettings);
+    const planDirty = planJson !== lastSyncedPlanJsonRef.current;
+    const settingsDirty = settingsJson !== lastSyncedSettingsJsonRef.current;
+
+    if (!planDirty && !settingsDirty) return;
+
     let isCancelled = false;
 
     const timer = window.setTimeout(async () => {
-      try {
-        await saveDailyPlan(activeDate, morningPlan);
-      } catch (err) {
-        console.log("saveDailyPlan deferred:", err);
+      if (planDirty) {
+        try {
+          await saveDailyPlan(activeDate, morningPlan);
+          lastSyncedPlanJsonRef.current = planJson;
+        } catch (err) {
+          console.log("saveDailyPlan deferred:", err);
+        }
       }
 
       if (isCancelled) return;
 
-      try {
-        await saveUserSettings(userSettings);
-      } catch (err) {
-        console.log("saveUserSettings deferred:", err);
+      if (settingsDirty) {
+        try {
+          await saveUserSettings(userSettings);
+          lastSyncedSettingsJsonRef.current = settingsJson;
+        } catch (err) {
+          console.log("saveUserSettings deferred:", err);
+        }
       }
     }, 350);
 
@@ -783,6 +920,7 @@ export default function App() {
               <ArchiveView
                 logs={loggedSessions}
                 setLogs={setLoggedSessions}
+                loadingMoreHistory={isLoadingHistoryChunks}
               />
             )}
             {currentTab === 'analysis' && (

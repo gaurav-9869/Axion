@@ -232,7 +232,7 @@ export async function completeInPlaceSession(
     const candidateKey = generateTopicKey(input.subject, cleanTopic, cleanChapter);
     matchedParent = candidateKey ? histories.get(candidateKey) : undefined;
 
-    // Fallback case-insensitive chapter/topic lookup so logging a revision always links to parent chapter
+    // Fallback case-insensitive topic lookup (never merge distinct topics solely because they share a chapter)
     if (!matchedParent) {
       const subKey = normalizeChapterKey(input.subject);
       const chapKey = normalizeChapterKey(cleanChapter);
@@ -242,20 +242,32 @@ export async function completeInPlaceSession(
         if (normalizeChapterKey(summary.subject) !== subKey) continue;
         const sumTopic = normalizeChapterKey(summary.topicName);
         const sumChap = normalizeChapterKey(summary.subTopicName);
-        if (
-          (topKey && (sumTopic === topKey || sumChap === topKey)) ||
-          (chapKey && (sumChap === chapKey || sumTopic === chapKey))
-        ) {
-          matchedParent = summary;
-          break;
+
+        if (topKey && sumTopic === topKey) {
+          // If both explicitly specify different chapters, don't merge across chapters
+          const bothDistinctChapters =
+            chapKey && sumChap && chapKey !== topKey && sumChap !== sumTopic;
+          if (!bothDistinctChapters || sumChap === chapKey) {
+            matchedParent = summary;
+            break;
+          }
         }
       }
     }
 
-    // Adopt canonical parent casing so history stays strictly grouped under one chapter entry
+    // Adopt canonical parent casing only for matching topic/chapter fields
     if (matchedParent) {
-      cleanTopic = normalizeChapterText(matchedParent.topicName) || cleanTopic;
-      cleanChapter = normalizeChapterText(matchedParent.subTopicName) || cleanChapter;
+      const sumTopic = normalizeChapterKey(matchedParent.topicName);
+      const sumChap = normalizeChapterKey(matchedParent.subTopicName);
+      const topKey = normalizeChapterKey(cleanTopic);
+      const chapKey = normalizeChapterKey(cleanChapter);
+
+      if (sumTopic === topKey) {
+        cleanTopic = normalizeChapterText(matchedParent.topicName) || cleanTopic;
+      }
+      if (sumChap && (sumChap === chapKey || chapKey === topKey)) {
+        cleanChapter = normalizeChapterText(matchedParent.subTopicName) || cleanChapter;
+      }
     }
   }
 

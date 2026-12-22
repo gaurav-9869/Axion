@@ -11,7 +11,7 @@ import ReactMarkdown from 'react-markdown';
 import { auth, onAuthStateChanged } from '../firebase';
 import {
   getDailyPlan,
-  getStudyLogs
+  getRecentStudyLogs
 } from '../services/dbService';
 import {
   getDailyChatMessages,
@@ -32,7 +32,7 @@ import {
   removeChatShortcut,
   DEFAULT_CHAT_SHORTCUTS
 } from '../services/shortcutService';
-import { generateWithGemini } from '../lib/gemini';
+import { streamWithGemini } from '../lib/gemini';
 import { sound } from '../utils/sound';
 import { AxIcon } from './AxionIcons';
 
@@ -57,6 +57,13 @@ const DEFAULT_GREETING: Message = {
   role: 'assistant',
   content: 'Ready. How would you like to structure your sessions today?'
 };
+
+function stripStreamingCommandPreview(raw: string): string {
+  return raw
+    .replace(/:::[\s\S]*?:::/g, '')
+    .replace(/:::[\s\S]*$/g, '')
+    .trim();
+}
 
 /**
  * Formats LaTeX/math notation ($...$, $$...$$, \frac, Greek symbols, superscripts)
@@ -161,22 +168,22 @@ export default function Chatbot({
   // Strictly close Assistant drawer on tab switch, screen rotation, viewport resize, or Escape
   useModalViewportGuard(isOpen, () => setIsOpen(false));
 
-  // Warm-sync full study logs when opening drawer so context stays fresh with 0ms send overhead
+  // Hydrate recent logs only if App state is empty when opening drawer
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || loggedSessions.length > 0) return;
     let active = true;
     const todayStr = getLocalDateString(0);
-    Promise.all([getStudyLogs(1000), getDailyPlan(todayStr)])
-      .then(([dbLogs, dbPlan]) => {
+    Promise.all([getRecentStudyLogs(7, 150), getDailyPlan(todayStr)])
+      .then(([recentPage, dbPlan]) => {
         if (!active) return;
-        if (dbLogs && dbLogs.length > 0) setLoggedSessions(dbLogs);
+        if (recentPage.logs && recentPage.logs.length > 0) setLoggedSessions(recentPage.logs);
         if (dbPlan && dbPlan.length > 0 && selectedDate === todayStr) setMorningPlan(dbPlan);
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [isOpen, selectedDate, setLoggedSessions, setMorningPlan]);
+  }, [isOpen, selectedDate, loggedSessions.length, setLoggedSessions, setMorningPlan]);
 
   // Load daily chat history and shortcuts
   useEffect(() => {
@@ -350,18 +357,17 @@ export default function Chatbot({
 
       let contextFilter = selectChatContextFilter(userMsg, messages, freshLogs, todayStr);
 
-      // Only query Firestore when data is needed and in-memory App state isn't populated yet
+      // Only query recent logs when in-memory App state isn't populated yet
       if (contextFilter.mode !== 'minimal' && (!freshLogs || freshLogs.length === 0)) {
         try {
-          const quickFetch = Promise.all([getStudyLogs(1000), getDailyPlan(todayStr)]);
-          const softTimeout = new Promise<null>(resolve => setTimeout(() => resolve(null), 2000));
+          const quickFetch = Promise.all([getRecentStudyLogs(7, 150), getDailyPlan(todayStr)]);
+          const softTimeout = new Promise<null>(resolve => setTimeout(() => resolve(null), 1500));
           const fetched = await Promise.race([quickFetch, softTimeout]);
           if (fetched) {
-            const [dbLogs, dbPlan] = fetched;
-            if (dbLogs && dbLogs.length > 0) {
-              freshLogs = dbLogs;
-              setLoggedSessions(dbLogs);
-              // Re-run filter against hydrated logs so custom subjects and chapter names match accurately
+            const [recentPage, dbPlan] = fetched;
+            if (recentPage?.logs && recentPage.logs.length > 0) {
+              freshLogs = recentPage.logs;
+              setLoggedSessions(recentPage.logs);
               contextFilter = selectChatContextFilter(userMsg, messages, freshLogs, todayStr);
             }
             if (dbPlan && dbPlan.length > 0 && selectedDate === todayStr) {
@@ -415,7 +421,28 @@ Rules:
 Current User Message: ${userMsg}`;
       }
 
-      const rawAiText = await generateWithGemini(systemPrompt);
+      let rawAiText = '';
+      let hasStreamedBubble = false;
+
+      for await (const chunk of streamWithGemini(systemPrompt)) {
+        if (!chunk) continue;
+        rawAiText += chunk;
+        const previewText = stripStreamingCommandPreview(rawAiText);
+        if (previewText) {
+          if (!hasStreamedBubble) {
+            hasStreamedBubble = true;
+            setMessages(prev => [...prev, { role: 'assistant', content: previewText }]);
+          } else {
+            setMessages(prev => {
+              if (prev.length === 0) return prev;
+              const next = [...prev];
+              next[next.length - 1] = { ...next[next.length - 1], content: previewText };
+              return next;
+            });
+          }
+        }
+      }
+
       const { cleanedText, commands } = extractEmbeddedCommands(rawAiText);
 
       const finalCommands =
@@ -435,35 +462,34 @@ Current User Message: ${userMsg}`;
             actionItems.push(`${op.type.toUpperCase()}: [${op.subject.toUpperCase()}] ${op.topic}`);
           }
         });
-
-        // Refresh logs and plans in state
-        const [updatedLogs, updatedPlan] = await Promise.all([
-          getStudyLogs(1000),
-          getDailyPlan(todayStr)
-        ]);
-        if (updatedLogs) setLoggedSessions(updatedLogs);
-        if (updatedPlan) setMorningPlan(updatedPlan);
       }
 
       const assistantReply =
         cleanedText ||
         (actionItems.length > 0 ? 'Updated your workspace.' : 'Done.');
 
-      // Update UI immediately without blocking on remote Firestore message persistence
-      setMessages(prev => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: assistantReply,
-          actionCard:
-            actionItems.length > 0
-              ? {
-                  title: 'Actions',
-                  items: actionItems
-                }
-              : undefined
-        }
-      ]);
+      const finalAssistantMsg: Message = {
+        role: 'assistant',
+        content: assistantReply,
+        actionCard:
+          actionItems.length > 0
+            ? {
+                title: 'Actions',
+                items: actionItems
+              }
+            : undefined
+      };
+
+      if (hasStreamedBubble) {
+        setMessages(prev => {
+          if (prev.length === 0) return [finalAssistantMsg];
+          const next = [...prev];
+          next[next.length - 1] = finalAssistantMsg;
+          return next;
+        });
+      } else {
+        setMessages(prev => [...prev, finalAssistantMsg]);
+      }
       sound.playSuccess();
 
       saveDailyChatMessage(selectedDate, {
@@ -642,7 +668,7 @@ Current User Message: ${userMsg}`;
                   ))
                 )}
 
-                {loading && (
+                {loading && messages[messages.length - 1]?.role !== 'assistant' && (
                   <div className="self-start axion-surface-l2 px-3.5 py-2.5 rounded-2xl rounded-bl-sm flex items-center gap-1.5">
                     <span
                       className="w-1.5 h-1.5 rounded-full animate-bounce"

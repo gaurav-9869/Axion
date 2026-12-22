@@ -25,7 +25,9 @@ import {
 import { MAX_POLICY_STAGES, MAX_STAGE_INTERVAL_DAYS } from '../lib/revision/policy';
 import {
   WallpaperPalette,
-  loadStoredWallpaperPalette
+  loadStoredWallpaperPalette,
+  loadLocalWallpaperSync,
+  loadLocalWallpaperAsync
 } from '../utils/wallpaperPalette';
 
 interface Props {
@@ -136,20 +138,18 @@ export default function Settings({
 
   // Wallpaper & Extracted Palette State
   const [selectedPresetId, setSelectedPresetId] = useState<string>(() => {
-    const saved =
-      localStorage.getItem('axion_custom_wallpaper') ||
-      localStorage.getItem('custom_wallpaper_url') ||
-      '';
-    if (!saved) return 'obsidian-emerald';
+    const saved = loadLocalWallpaperSync();
+    if (!saved) {
+      const marker = localStorage.getItem('axion_custom_wallpaper');
+      if (marker === '__idb__') return 'custom';
+      return 'obsidian-emerald';
+    }
     const match = WALLPAPER_PRESETS.find(p => p.url === saved);
     if (match) return match.id;
     return 'custom';
   });
   const [customWallpaperPreview, setCustomWallpaperPreview] = useState<string | null>(() => {
-    const saved =
-      localStorage.getItem('axion_custom_wallpaper') ||
-      localStorage.getItem('custom_wallpaper_url') ||
-      '';
+    const saved = loadLocalWallpaperSync();
     const unwrapped = saved.startsWith('url(')
       ? saved.replace(/^url\(["']?/, '').replace(/["']?\)$/, '')
       : saved;
@@ -162,13 +162,32 @@ export default function Settings({
   );
 
   useEffect(() => {
+    let active = true;
+    if (!customWallpaperPreview) {
+      loadLocalWallpaperAsync()
+        .then(cached => {
+          if (!active || !cached) return;
+          const unwrapped = cached.startsWith('url(')
+            ? cached.replace(/^url\(["']?/, '').replace(/["']?\)$/, '')
+            : cached;
+          if (/^(data:image|https?:\/\/|\/)/i.test(unwrapped)) {
+            setCustomWallpaperPreview(unwrapped);
+            setSelectedPresetId('custom');
+          }
+        })
+        .catch(() => {});
+    }
+
     const onPaletteChange = (e: Event) => {
       const detail = (e as CustomEvent<WallpaperPalette>).detail;
       if (detail) setActivePalette(detail);
     };
     window.addEventListener('axion-palette-change', onPaletteChange);
-    return () => window.removeEventListener('axion-palette-change', onPaletteChange);
-  }, []);
+    return () => {
+      active = false;
+      window.removeEventListener('axion-palette-change', onPaletteChange);
+    };
+  }, [customWallpaperPreview]);
 
   // Protected Gemini API Key State (fetched into memory from users/{uid}/secrets/config after Auth; never in localStorage)
   const [isSignedIn, setIsSignedIn] = useState<boolean>(() => Boolean(auth.currentUser));

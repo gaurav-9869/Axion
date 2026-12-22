@@ -403,12 +403,17 @@ import {
   WallpaperPalette,
   extractPaletteFromWallpaper,
   applyWallpaperPaletteToCSS,
-  buildFallbackPalette
+  buildFallbackPalette,
+  saveLocalWallpaperCache,
+  saveWallpaperSourceSignature,
+  hasCachedPaletteForSource,
+  loadStoredWallpaperPalette
 } from '../utils/wallpaperPalette';
 
 /**
  * Immediately binds a wallpaper image URL / Data URL or gradient preset to the Level 0 CSS variables,
- * extracts dominant primary/secondary/accent colors via offscreen <canvas>, and applies palette CSS tokens.
+ * caches it locally (localStorage + IndexedDB for large images), extracts dominant colors via offscreen <canvas>,
+ * and caches the palette signature so subsequent boots skip re-extraction.
  */
 export async function applyWallpaperToEnvironment(
   urlOrCss: string,
@@ -424,26 +429,32 @@ export async function applyWallpaperToEnvironment(
 
   const resolvedCss = isCssFunction ? cleanSource : `url("${cleanSource}")`;
 
-  // Apply fallback immediately so UI reacts at 0ms while canvas samples pixels
-  const immediateFallback = buildFallbackPalette(fallbackAccentColor);
-  applyWallpaperPaletteToCSS(immediateFallback);
+  await saveLocalWallpaperCache(cleanSource);
 
   if (root) {
     root.style.setProperty('--wallpaper-url', resolvedCss);
   }
 
-  try {
-    localStorage.setItem('axion_custom_wallpaper', cleanSource);
-    localStorage.setItem('custom_wallpaper_url', resolvedCss);
-    localStorage.setItem('custom_wallpaper_color', immediateFallback.primary);
-  } catch {}
-
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('axion-wallpaper-change', { detail: cleanSource }));
   }
 
+  // If this exact wallpaper already has a cached extracted palette, apply & return immediately
+  if (hasCachedPaletteForSource(cleanSource)) {
+    const cachedPalette = loadStoredWallpaperPalette();
+    applyWallpaperPaletteToCSS(cachedPalette);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('axion-palette-change', { detail: cachedPalette }));
+    }
+    return cachedPalette;
+  }
+
+  const immediateFallback = buildFallbackPalette(fallbackAccentColor);
+  applyWallpaperPaletteToCSS(immediateFallback);
+
   const extracted = await extractPaletteFromWallpaper(cleanSource, fallbackAccentColor);
   applyWallpaperPaletteToCSS(extracted);
+  saveWallpaperSourceSignature(cleanSource);
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('axion-palette-change', { detail: extracted }));

@@ -451,6 +451,11 @@ async function startServer() {
 
   // Server-side streaming endpoint via Server-Sent Events (SSE)
   app.post("/api/gemini/stream", geminiRateLimit, async (req, res) => {
+    let clientClosed = false;
+    req.on("close", () => {
+      clientClosed = true;
+    });
+
     try {
       const apiKey = getResolvedApiKey(req);
       if (!apiKey) {
@@ -467,42 +472,81 @@ async function startServer() {
 
       const ai = createAiClient(apiKey);
 
-      let responseStream;
+      const startStreamingResponse = () => {
+        if (!res.headersSent) {
+          res.setHeader("Content-Type", "text/event-stream");
+          res.setHeader("Cache-Control", "no-cache");
+          res.setHeader("Connection", "keep-alive");
+          res.flushHeaders?.();
+        }
+      };
+
       try {
-        responseStream = await ai.models.generateContentStream({
-          model: PRIMARY_GEMINI_MODEL,
-          contents: prompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+        const fastStream = await ai.interactions.create({
+          model: "gemini-helium",
+          input: prompt,
+          generation_config: { thinking_level: "minimal" },
+          stream: true,
+          store: false
+        });
+
+        startStreamingResponse();
+
+        for await (const event of fastStream as AsyncIterable<any>) {
+          if (clientClosed) break;
+          if (event?.event_type === "step.delta" && event?.delta?.type === "text" && event?.delta?.text) {
+            res.write(`data: ${JSON.stringify({ text: event.delta.text })}\n\n`);
           }
-        });
-      } catch (primaryErr: any) {
-        if (!shouldFallbackModel(primaryErr)) {
-          throw primaryErr;
         }
-        responseStream = await ai.models.generateContentStream({
-          model: FALLBACK_GEMINI_MODEL,
-          contents: prompt
-        });
-      }
 
-      res.setHeader("Content-Type", "text/event-stream");
-      res.setHeader("Cache-Control", "no-cache");
-      res.setHeader("Connection", "keep-alive");
+        if (!clientClosed) {
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
+        return;
+      } catch (fastErr: any) {
+        if (res.headersSent || !shouldFallbackModel(fastErr)) {
+          throw fastErr;
+        }
 
-      for await (const chunk of responseStream) {
-        if (chunk.text) {
-          res.write(`data: ${JSON.stringify({ text: chunk.text })}\n\n`);
+        let responseStream;
+        try {
+          responseStream = await ai.models.generateContentStream({
+            model: FALLBACK_GEMINI_MODEL,
+            contents: prompt
+          });
+        } catch (fallbackErr: any) {
+          if (!shouldFallbackModel(fallbackErr)) {
+            throw fallbackErr;
+          }
+          responseStream = await ai.models.generateContentStream({
+            model: PRIMARY_GEMINI_MODEL,
+            contents: prompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+            }
+          });
+        }
+
+        startStreamingResponse();
+
+        for await (const chunk of responseStream) {
+          if (clientClosed) break;
+          if (chunk.text) {
+            res.write(`data: ${JSON.stringify({ text: chunk.text })}\n\n`);
+          }
+        }
+
+        if (!clientClosed) {
+          res.write("data: [DONE]\n\n");
+          res.end();
         }
       }
-
-      res.write("data: [DONE]\n\n");
-      res.end();
     } catch (error: any) {
       const classified = classifyGeminiError(error);
       if (!res.headersSent) {
         res.status(classified.status).json({ code: classified.code, error: classified.message });
-      } else {
+      } else if (!clientClosed) {
         res.write(`data: ${JSON.stringify({ error: classified.message })}\n\n`);
         res.end();
       }

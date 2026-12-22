@@ -682,8 +682,10 @@ export function buildFilteredSessionContext(
       return `- [${c.subject}] ${c.topic}${chapLabel}: ${c.sessions}x [${Array.from(c.modes).join('/')}], ${c.mins}m, ${c.questions}Q/${c.errors}E${avgR}, last:${c.lastDate}${due}`;
     });
 
-  const includeNotes = matchedLogs.length <= 250;
-  const timelineLines = matchedLogs.map(l => {
+  const MAX_TIMELINE_SESSIONS = 120;
+  const timelinePool = matchedLogs.slice(0, MAX_TIMELINE_SESSIONS);
+  const includeNotes = timelinePool.length <= 120;
+  const timelineLines = timelinePool.map(l => {
     const dateKey = getLogDateKey(l, todayStr);
     const sub = (l.subject || 'other').toUpperCase();
     const mode = l.sessionType || 'Study';
@@ -761,8 +763,13 @@ export function buildFilteredSessionContext(
     sections.push(`Chapters in Scope (${chapterLines.length}):\n${chapterLines.join('\n')}`);
   }
 
+  const timelineHeading =
+    matchedLogs.length > MAX_TIMELINE_SESSIONS
+      ? `Sessions in Scope (latest ${timelinePool.length} of ${matchedLogs.length}, newest first)`
+      : `Sessions in Scope (${timelineLines.length} sessions, newest first)`;
+
   sections.push(
-    `Sessions in Scope (${timelineLines.length} sessions, newest first):\n${timelineLines.length > 0 ? timelineLines.join('\n') : 'None'}`
+    `${timelineHeading}:\n${timelineLines.length > 0 ? timelineLines.join('\n') : 'None'}`
   );
 
   return sections.join('\n\n');
