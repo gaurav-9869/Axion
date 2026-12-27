@@ -9,7 +9,14 @@ import {
   getTotalStudyTime,
   normalizeLogRecord
 } from '../types';
-import { saveStudyLog, saveDailyPlan, cleanUndefined } from './dbService';
+import {
+  saveStudyLog,
+  saveDailyPlan,
+  cleanUndefined,
+  buildPlanRevisionKey,
+  getCachedDismissedRevisionsSync,
+  undismissRevisionKey
+} from './dbService';
 import {
   buildTopicHistories,
   calculateAdaptiveInterval,
@@ -400,19 +407,41 @@ export async function appendDirectiveTask(
   };
 
   const updatedPlan = [...currentPlan, newItem];
-  await saveDailyPlan(dateStr, updatedPlan);
+  if (mode === 'Revise') {
+    const revKey = buildPlanRevisionKey(subject, resolvedTopic);
+    const updatedDismissed = await undismissRevisionKey(dateStr, revKey);
+    await saveDailyPlan(dateStr, updatedPlan, updatedDismissed);
+  } else {
+    await saveDailyPlan(dateStr, updatedPlan);
+  }
   return updatedPlan;
 }
 
 /**
- * Removes a plan item from the daily queue.
+ * Removes a plan item from the daily queue and persists any dismissed scheduled revision key.
  */
 export async function removePlanItem(
   dateStr: string,
   planId: string,
   currentPlan: PlanItem[]
 ): Promise<PlanItem[]> {
+  const deletedItem = currentPlan.find(p => p.id === planId);
   const updatedPlan = currentPlan.filter(p => p.id !== planId);
-  await saveDailyPlan(dateStr, updatedPlan);
+
+  if (deletedItem && (deletedItem.isScheduledRevision || deletedItem.sessionType === 'Revise')) {
+    const revKey = buildPlanRevisionKey(deletedItem.subject, deletedItem.topic);
+    const currentDismissed = getCachedDismissedRevisionsSync(dateStr);
+    const nextDismissed =
+      revKey && !currentDismissed.includes(revKey)
+        ? [...currentDismissed, revKey].slice(-100)
+        : currentDismissed;
+    if (revKey && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('axion-revision-dismissed', { detail: { date: dateStr, key: revKey } }));
+    }
+    await saveDailyPlan(dateStr, updatedPlan, nextDismissed);
+  } else {
+    await saveDailyPlan(dateStr, updatedPlan);
+  }
+
   return updatedPlan;
 }

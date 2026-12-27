@@ -98,10 +98,15 @@ export default function Tracker({
   const [exitingPlanIds, setExitingPlanIds] = useState<Record<string, boolean>>({});
   const [completingPlanIds, setCompletingPlanIds] = useState<Record<string, boolean>>({});
   const completeTimersRef = useRef<Record<string, number>>({});
+  const deleteTimersRef = useRef<Record<string, number>>({});
+  const pendingDeletedIdsRef = useRef<Set<string>>(new Set());
+  const morningPlanRef = useRef<PlanItem[]>(morningPlan);
+  morningPlanRef.current = morningPlan;
 
   useEffect(() => {
     return () => {
       Object.values(completeTimersRef.current).forEach(id => window.clearTimeout(id));
+      Object.values(deleteTimersRef.current).forEach(id => window.clearTimeout(id));
     };
   }, []);
 
@@ -238,7 +243,10 @@ export default function Tracker({
       setCompletingPlanIds(prev => ({ ...prev, [item.id]: true }));
       completeTimersRef.current[item.id] = window.setTimeout(() => {
         delete completeTimersRef.current[item.id];
-        const updatedPlan: PlanItem[] = morningPlan.map(p =>
+        const latestPlan = morningPlanRef.current.filter(
+          p => !pendingDeletedIdsRef.current.has(p.id)
+        );
+        const updatedPlan: PlanItem[] = latestPlan.map(p =>
           p.id === item.id ? { ...p, status: 'completed' as const } : p
         );
         setMorningPlan(updatedPlan);
@@ -261,7 +269,10 @@ export default function Tracker({
         return next;
       });
       if (item.status === 'completed') {
-        const updatedPlan: PlanItem[] = morningPlan.map(p =>
+        const latestPlan = morningPlanRef.current.filter(
+          p => !pendingDeletedIdsRef.current.has(p.id)
+        );
+        const updatedPlan: PlanItem[] = latestPlan.map(p =>
           p.id === item.id ? { ...p, status: 'pending' as const } : p
         );
         setMorningPlan(updatedPlan);
@@ -394,6 +405,21 @@ export default function Tracker({
       );
 
       setLoggedSessions(prev => deduplicateLogs([newLog, ...prev]));
+      if (linkedPlanId) {
+        if (completeTimersRef.current[linkedPlanId]) {
+          window.clearTimeout(completeTimersRef.current[linkedPlanId]);
+        }
+        setCompletingPlanIds(prev => ({ ...prev, [linkedPlanId]: true }));
+        completeTimersRef.current[linkedPlanId] = window.setTimeout(() => {
+          delete completeTimersRef.current[linkedPlanId];
+          setCompletingPlanIds(prev => {
+            if (!prev[linkedPlanId]) return prev;
+            const next = { ...prev };
+            delete next[linkedPlanId];
+            return next;
+          });
+        }, 320);
+      }
       setMorningPlan(updatedPlan);
 
       const allDailyCompleted =
@@ -415,22 +441,36 @@ export default function Tracker({
     }
   };
 
-  // Delete Task from Plan (180ms collapse before removal)
+  // Delete Task from Plan (persist immediately to DB; collapse 180ms visually before removing row)
   const handleDeleteTask = (planId: string) => {
-    if (exitingPlanIds[planId]) return;
+    if (pendingDeletedIdsRef.current.has(planId) || exitingPlanIds[planId]) return;
     sound.playTap();
+
+    if (completeTimersRef.current[planId]) {
+      window.clearTimeout(completeTimersRef.current[planId]);
+      delete completeTimersRef.current[planId];
+    }
+
+    pendingDeletedIdsRef.current.add(planId);
     setExitingPlanIds(prev => ({ ...prev, [planId]: true }));
-    setTimeout(async () => {
-      try {
-        const updated = await removePlanItem(todayDateStr, planId, morningPlan);
-        setMorningPlan(updated);
-      } finally {
-        setExitingPlanIds(prev => {
-          const next = { ...prev };
-          delete next[planId];
-          return next;
-        });
-      }
+
+    // Snapshot excludes any other tasks already queued for deletion, while retaining `planId` so removePlanItem can dismiss revision metadata if needed
+    const snapshot = morningPlanRef.current.filter(
+      p => p.id === planId || !pendingDeletedIdsRef.current.has(p.id)
+    );
+    void removePlanItem(todayDateStr, planId, snapshot).catch(err => {
+      console.warn('Failed to sync task deletion:', err);
+    });
+
+    deleteTimersRef.current[planId] = window.setTimeout(() => {
+      delete deleteTimersRef.current[planId];
+      pendingDeletedIdsRef.current.delete(planId);
+      setMorningPlan(prev => prev.filter(p => p.id !== planId));
+      setExitingPlanIds(prev => {
+        const next = { ...prev };
+        delete next[planId];
+        return next;
+      });
     }, 180);
   };
 
@@ -714,15 +754,21 @@ export default function Tracker({
                     } ${isExiting ? 'ax-item-exit' : ''}`}
                   >
                     <div className="flex items-center gap-3.5 min-w-0">
-                      {/* Isolated 22x22 High-Visibility Task Checkbox */}
+                      {/* Isolated 22x22 High-Visibility Task Checkbox (opens Session Log modal for pending tasks; unchecks completed tasks) */}
                       <button
                         type="button"
                         role="checkbox"
                         aria-checked={isChecked}
                         data-checked={isChecked ? 'true' : 'false'}
-                        onClick={() => handleTogglePlanComplete(item)}
+                        onClick={() => {
+                          if (!isChecked) {
+                            openLogModalFromPlan(item, true);
+                          } else {
+                            handleTogglePlanComplete(item);
+                          }
+                        }}
                         className={`task-checkbox-btn ${isChecked ? 'is-checked' : ''}`}
-                        title={isChecked ? 'Mark Incomplete' : 'Mark Complete'}
+                        title={isChecked ? 'Mark Incomplete' : 'Log & Complete'}
                       >
                         <svg
                           className="w-3.5 h-3.5 pointer-events-none"
@@ -807,22 +853,6 @@ export default function Tracker({
                           <AxIcon name="mcq" className="w-3.5 h-3.5" />
                           <span>{item.mcqCount}</span>
                         </div>
-                      )}
-
-                      {!isChecked && (
-                        <button
-                          onClick={() => openLogModalFromPlan(item)}
-                          className={`ax-tap rounded-xl text-xs font-semibold border cursor-pointer flex items-center justify-center ${
-                            isMobile ? 'min-h-[44px] px-4 py-2' : 'px-3 py-1.5'
-                          }`}
-                          style={{
-                            color: modeColor,
-                            borderColor: `${modeColor}45`,
-                            backgroundColor: `${modeColor}18`
-                          }}
-                        >
-                          Log
-                        </button>
                       )}
 
                       <button

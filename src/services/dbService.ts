@@ -37,6 +37,65 @@ import {
 
 const RECENT_LOGS_CACHE_KEY = 'axion_recent_logs_cache_v1';
 
+export function buildPlanRevisionKey(subject: string, topic: string): string {
+  return `${(subject || '').trim().toLowerCase()}::${(topic || '').trim().toLowerCase()}`;
+}
+
+export function getCachedDismissedRevisionsSync(date: string): string[] {
+  try {
+    const raw = localStorage.getItem(`axion_dismissed_revs_${date}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === 'string');
+    }
+  } catch {}
+  return [];
+}
+
+export function cacheDismissedRevisionsLocally(date: string, keys: string[]): void {
+  try {
+    const unique = Array.from(new Set(keys)).slice(-100);
+    localStorage.setItem(`axion_dismissed_revs_${date}`, JSON.stringify(unique));
+  } catch {}
+}
+
+export async function dismissRevisionKey(date: string, key: string): Promise<string[]> {
+  if (!key) return getCachedDismissedRevisionsSync(date);
+  const current = getCachedDismissedRevisionsSync(date);
+  const next = current.includes(key) ? current : [...current, key].slice(-100);
+  cacheDismissedRevisionsLocally(date, next);
+  window.dispatchEvent(new CustomEvent('axion-revision-dismissed', { detail: { date, key } }));
+  if (auth.currentUser) {
+    const uid = auth.currentUser.uid;
+    try {
+      const docRef = doc(db, 'users', uid, 'plans', date);
+      await setDoc(docRef, cleanUndefined({ date, dismissedRevisions: next, timestamp: Date.now() }), { merge: true });
+    } catch (error) {
+      console.warn('dismissRevisionKey Firestore notice:', error);
+    }
+  }
+  return next;
+}
+
+export async function undismissRevisionKey(date: string, key: string): Promise<string[]> {
+  if (!key) return getCachedDismissedRevisionsSync(date);
+  const current = getCachedDismissedRevisionsSync(date);
+  if (!current.includes(key)) return current;
+  const next = current.filter(k => k !== key);
+  cacheDismissedRevisionsLocally(date, next);
+  window.dispatchEvent(new CustomEvent('axion-revision-undismissed', { detail: { date, key } }));
+  if (auth.currentUser) {
+    const uid = auth.currentUser.uid;
+    try {
+      const docRef = doc(db, 'users', uid, 'plans', date);
+      await setDoc(docRef, cleanUndefined({ date, dismissedRevisions: next, timestamp: Date.now() }), { merge: true });
+    } catch (error) {
+      console.warn('undismissRevisionKey Firestore notice:', error);
+    }
+  }
+  return next;
+}
+
 export function getCachedDailyPlanSync(date: string): PlanItem[] {
   try {
     const localStr = localStorage.getItem(`axion_plan_${date}`) || localStorage.getItem(`pcbm_plan_${date}`);
@@ -484,14 +543,32 @@ export async function deleteStudyLog(logId: string): Promise<void> {
   }
 }
 
-export async function saveDailyPlan(date: string, plan: PlanItem[]): Promise<void> {
+export async function saveDailyPlan(
+  date: string,
+  plan: PlanItem[],
+  dismissedRevisions?: string[]
+): Promise<void> {
   cacheDailyPlanLocally(date, plan);
+  if (dismissedRevisions !== undefined) {
+    cacheDismissedRevisionsLocally(date, dismissedRevisions);
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('axion-plan-persisted', {
+        detail: { date, planJson: JSON.stringify(plan) }
+      })
+    );
+  }
   if (auth.currentUser) {
     const uid = auth.currentUser.uid;
     const path = `users/${uid}/plans/${date}`;
+    const payload =
+      dismissedRevisions !== undefined
+        ? { date, plan, dismissedRevisions: dismissedRevisions.slice(-100), timestamp: Date.now() }
+        : { date, plan, timestamp: Date.now() };
     try {
       const docRef = doc(db, 'users', uid, 'plans', date);
-      await setDoc(docRef, cleanUndefined({ date, plan, timestamp: Date.now() }), { merge: true });
+      await setDoc(docRef, cleanUndefined(payload), { merge: true });
     } catch (error) {
       try {
         handleFirestoreError(error, OperationType.WRITE, path);
@@ -545,7 +622,10 @@ export async function getWeeklyReflections(): Promise<WeeklyReflection[]> {
   return [];
 }
 
-export async function getDailyPlan(date: string): Promise<PlanItem[]> {
+export async function getDailyPlanRecord(date: string): Promise<{
+  plan: PlanItem[];
+  dismissedRevisions: string[];
+}> {
   const planMap = new Map<string, PlanItem>();
 
   // Query Firestore if active
@@ -556,56 +636,66 @@ export async function getDailyPlan(date: string): Promise<PlanItem[]> {
       const snap = await getDoc(docRef);
       if (snap.exists()) {
         const data = snap.data();
+        const cloudDismissed = Array.isArray(data.dismissedRevisions)
+          ? data.dismissedRevisions.filter((x: unknown): x is string => typeof x === 'string')
+          : getCachedDismissedRevisionsSync(date);
+        cacheDismissedRevisionsLocally(date, cloudDismissed);
+
         if (Array.isArray(data.plan)) {
-          data.plan.forEach((p: PlanItem) => p.id && planMap.set(p.id, p));
+          data.plan.forEach((p: PlanItem) => p?.id && planMap.set(p.id, p));
           const resolved = Array.from(planMap.values());
           cacheDailyPlanLocally(date, resolved);
-          return resolved;
+          return { plan: resolved, dismissedRevisions: cloudDismissed };
         }
+        return { plan: [], dismissedRevisions: cloudDismissed };
       }
     } catch (error) {
       console.warn("Firestore getDailyPlan notice:", error);
     }
   }
 
+  const localDismissed = getCachedDismissedRevisionsSync(date);
   try {
     const localStr = localStorage.getItem(`axion_plan_${date}`) || localStorage.getItem(`pcbm_plan_${date}`);
     if (localStr) {
       const parsed = JSON.parse(localStr);
       if (Array.isArray(parsed)) {
         parsed.forEach((p: PlanItem) => p?.id && planMap.set(p.id, p));
-        return Array.from(planMap.values());
+        return { plan: Array.from(planMap.values()), dismissedRevisions: localDismissed };
       }
     }
   } catch {}
 
-  return [];
+  return { plan: [], dismissedRevisions: localDismissed };
+}
+
+export async function getDailyPlan(date: string): Promise<PlanItem[]> {
+  const record = await getDailyPlanRecord(date);
+  return record.plan;
 }
 
 export async function deleteDailyPlanItem(date: string, planId: string): Promise<boolean> {
-  if (auth.currentUser) {
-    const uid = auth.currentUser.uid;
-    const path = `users/${uid}/plans/${date}`;
-    try {
-      const docRef = doc(db, 'users', uid, 'plans', date);
-      const snap = await getDoc(docRef);
-      if (snap.exists()) {
-        const data = snap.data();
-        if (Array.isArray(data.plan)) {
-          const currentPlan: PlanItem[] = data.plan;
-          const filtered = currentPlan.filter(p => p.id !== planId);
-          if (filtered.length !== currentPlan.length) {
-            await setDoc(docRef, cleanUndefined({ date, plan: filtered, timestamp: Date.now() }), { merge: true });
-            window.dispatchEvent(new CustomEvent('axion-plan-deleted', { detail: { date, planId } }));
-            return true;
-          }
-        }
-      }
-    } catch (error) {
-      console.warn("deleteDailyPlanItem error:", error);
+  const record = await getDailyPlanRecord(date);
+  const currentPlan = record.plan;
+  const target = currentPlan.find(p => p.id === planId);
+  const filtered = currentPlan.filter(p => p.id !== planId);
+
+  if (filtered.length === currentPlan.length) {
+    return false;
+  }
+
+  let nextDismissed = record.dismissedRevisions;
+  if (target && (target.isScheduledRevision || target.sessionType === 'Revise')) {
+    const revKey = buildPlanRevisionKey(target.subject, target.topic);
+    if (revKey && !nextDismissed.includes(revKey)) {
+      nextDismissed = [...nextDismissed, revKey].slice(-100);
+      window.dispatchEvent(new CustomEvent('axion-revision-dismissed', { detail: { date, key: revKey } }));
     }
   }
-  return false;
+
+  await saveDailyPlan(date, filtered, nextDismissed);
+  window.dispatchEvent(new CustomEvent('axion-plan-deleted', { detail: { date, planId } }));
+  return true;
 }
 
 export async function getPlansForDateRange(startDate: string, endDate: string): Promise<Record<string, PlanItem[]>> {

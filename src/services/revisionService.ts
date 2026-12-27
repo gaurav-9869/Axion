@@ -9,7 +9,14 @@ import {
   generateTopicKey,
   SPACED_REPETITION_CONFIG
 } from '../lib/revision/revisionEngine';
-import { deleteStudyLog, saveDailyPlan, saveStudyLog, cleanUndefined } from './dbService';
+import {
+  deleteStudyLog,
+  saveDailyPlan,
+  saveStudyLog,
+  cleanUndefined,
+  buildPlanRevisionKey,
+  undismissRevisionKey
+} from './dbService';
 import { getIntervalSettings, IntervalSettings } from './settingsService';
 import { computeDynamicNextReview, normalizeChapterKey, normalizeChapterText } from '../lib/revision/policy';
 import { db, auth, doc, deleteDoc, getDoc, writeBatch } from '../firebase';
@@ -628,7 +635,11 @@ export async function queueTopicForToday(
         : p
     );
     try {
-      await saveDailyPlan(todayDateStr, updatedExisting);
+      const nextDismissed = await undismissRevisionKey(
+        todayDateStr,
+        buildPlanRevisionKey(group.subject, group.topic)
+      );
+      await saveDailyPlan(todayDateStr, updatedExisting, nextDismissed);
     } catch {}
     return updatedExisting;
   }
@@ -648,7 +659,11 @@ export async function queueTopicForToday(
 
   const updated = [...currentPlan, newItem];
   try {
-    await saveDailyPlan(todayDateStr, updated);
+    const nextDismissed = await undismissRevisionKey(
+      todayDateStr,
+      buildPlanRevisionKey(group.subject, group.topic)
+    );
+    await saveDailyPlan(todayDateStr, updated, nextDismissed);
   } catch {}
   return updated;
 }

@@ -21,7 +21,9 @@ import {
   deleteDailyPlanItem,
   getShortcuts as dbGetShortcuts,
   deleteShortcut as dbDeleteShortcut,
-  cleanUndefined
+  cleanUndefined,
+  buildPlanRevisionKey,
+  undismissRevisionKey
 } from './dbService';
 import { addChatShortcut } from './shortcutService';
 import { parseNaturalDate, formatDate } from '../utils/dateParser';
@@ -852,7 +854,11 @@ export async function scheduleAdaptiveRevisionToPlan(
   }
 
   const updatedPlans = [...currentPlans, newPlanItem];
-  await saveDailyPlan(parsedDate, updatedPlans);
+  const nextDismissed = await undismissRevisionKey(
+    parsedDate,
+    buildPlanRevisionKey(normalizedSubject, topic.trim())
+  );
+  await saveDailyPlan(parsedDate, updatedPlans, nextDismissed);
 
   return {
     success: true,

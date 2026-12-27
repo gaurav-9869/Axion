@@ -25,6 +25,7 @@ import { generateAdaptiveRecommendations } from './lib/revision/revisionEngine';
 import { auth, onAuthStateChanged } from './firebase';
 import { 
   getDailyPlan, 
+  getDailyPlanRecord,
   saveDailyPlan, 
   getRecentStudyLogs,
   getStudyLogsPage,
@@ -37,6 +38,8 @@ import {
   getCachedDailyPlanSync,
   getCachedRecentLogsSync,
   getCachedUserSettingsSync,
+  getCachedDismissedRevisionsSync,
+  buildPlanRevisionKey,
   cacheRecentLogsLocally
 } from './services/dbService';
 import { syncDailyMasterBlocksToCalendar } from './services/calendarService';
@@ -146,6 +149,10 @@ export default function App() {
 
   const lastSyncedPlanJsonRef = useRef<string>('');
   const lastSyncedSettingsJsonRef = useRef<string>('');
+  const pendingPlanSyncTimerRef = useRef<number | null>(null);
+  const dismissedRevisionsRef = useRef<Set<string>>(
+    new Set(getCachedDismissedRevisionsSync(activeDate))
+  );
 
   // Core Visual Engine States
   const [surfaceMode, setSurfaceMode] = useState<'dark' | 'light'>('dark');
@@ -339,6 +346,34 @@ export default function App() {
     };
     window.addEventListener('axion-plan-deleted', handlePlanDeleted);
 
+    const handlePlanPersisted = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (detail && detail.date === activeDate && typeof detail.planJson === 'string') {
+        lastSyncedPlanJsonRef.current = detail.planJson;
+        if (pendingPlanSyncTimerRef.current !== null) {
+          window.clearTimeout(pendingPlanSyncTimerRef.current);
+          pendingPlanSyncTimerRef.current = null;
+        }
+      }
+    };
+    window.addEventListener('axion-plan-persisted', handlePlanPersisted);
+
+    const handleRevisionDismissed = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (detail && detail.date === activeDate && detail.key) {
+        dismissedRevisionsRef.current.add(detail.key);
+      }
+    };
+    window.addEventListener('axion-revision-dismissed', handleRevisionDismissed);
+
+    const handleRevisionUndismissed = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (detail && detail.date === activeDate && detail.key) {
+        dismissedRevisionsRef.current.delete(detail.key);
+      }
+    };
+    window.addEventListener('axion-revision-undismissed', handleRevisionUndismissed);
+
     const handleProfileUpdated = (e: Event) => {
       const detail = (e as CustomEvent).detail;
       setProfileImg(detail?.picture || null);
@@ -352,6 +387,9 @@ export default function App() {
       window.removeEventListener('axion-plan-created', handlePlanCreated);
       window.removeEventListener('axion-plan-updated', handlePlanUpdated);
       window.removeEventListener('axion-plan-deleted', handlePlanDeleted);
+      window.removeEventListener('axion-plan-persisted', handlePlanPersisted);
+      window.removeEventListener('axion-revision-dismissed', handleRevisionDismissed);
+      window.removeEventListener('axion-revision-undismissed', handleRevisionUndismissed);
       window.removeEventListener('axion-profile-updated', handleProfileUpdated);
     };
   }, [activeDate]);
@@ -389,7 +427,11 @@ export default function App() {
     setIsLoaded(false);
     setIsLoadingHistoryChunks(false);
 
-    const mergeDueRevisionsIntoPlan = (basePlan: PlanItem[], logsPool: LogItem[]): PlanItem[] => {
+    const mergeDueRevisionsIntoPlan = (
+      basePlan: PlanItem[],
+      logsPool: LogItem[],
+      dismissedSet: Set<string> = dismissedRevisionsRef.current
+    ): PlanItem[] => {
       try {
         const recommendations = generateAdaptiveRecommendations(logsPool, activeDate);
         const dueTodayRecs = recommendations.filter(
@@ -398,6 +440,11 @@ export default function App() {
 
         let added: PlanItem[] | null = null;
         dueTodayRecs.forEach(rec => {
+          const revKey = buildPlanRevisionKey(rec.subject, rec.topic);
+          if (revKey && dismissedSet.has(revKey)) {
+            return;
+          }
+
           const listToCheck = added || basePlan;
           const alreadyInPlan = listToCheck.some(
             p =>
@@ -458,14 +505,19 @@ export default function App() {
           getSubjectPreferences(),
           getUserSettings(),
           fetchRevisionPolicyFromFirestore(),
-          getDailyPlan(activeDate),
+          getDailyPlanRecord(activeDate),
           getRecentStudyLogs(7, 150)
         ]);
 
         if (isCancelled) return;
 
         const settings = settingsRes.status === 'fulfilled' ? settingsRes.value : null;
-        const basePlan: PlanItem[] = planRes.status === 'fulfilled' ? planRes.value : [];
+        const planRecord =
+          planRes.status === 'fulfilled'
+            ? planRes.value
+            : { plan: [], dismissedRevisions: getCachedDismissedRevisionsSync(activeDate) };
+        const basePlan: PlanItem[] = planRecord.plan;
+        dismissedRevisionsRef.current = new Set(planRecord.dismissedRevisions);
         const recentPage =
           recentLogsRes.status === 'fulfilled'
             ? recentLogsRes.value
@@ -476,7 +528,11 @@ export default function App() {
           cacheRecentLogsLocally(accumulatedLogs);
         }
 
-        const initialPlan = mergeDueRevisionsIntoPlan([...basePlan], accumulatedLogs);
+        const initialPlan = mergeDueRevisionsIntoPlan(
+          [...basePlan],
+          accumulatedLogs,
+          dismissedRevisionsRef.current
+        );
 
         if (settings) {
           let resolvedWallpaper =
@@ -547,7 +603,7 @@ export default function App() {
           }
         }
 
-        lastSyncedPlanJsonRef.current = JSON.stringify(initialPlan);
+        lastSyncedPlanJsonRef.current = JSON.stringify(basePlan);
         setMorningPlan(initialPlan);
         if (accumulatedLogs.length > 0 || !recentPage.hasMore) {
           setLoggedSessions(accumulatedLogs);
@@ -571,7 +627,9 @@ export default function App() {
             if (page.logs.length > 0) {
               accumulatedLogs = deduplicateLogs([...accumulatedLogs, ...page.logs]);
               setLoggedSessions(prev => deduplicateLogs([...prev, ...page.logs]));
-              setMorningPlan(prev => mergeDueRevisionsIntoPlan(prev, accumulatedLogs));
+              setMorningPlan(prev =>
+                mergeDueRevisionsIntoPlan(prev, accumulatedLogs, dismissedRevisionsRef.current)
+              );
             } else if (accumulatedLogs.length === 0) {
               setLoggedSessions([]);
             }
@@ -613,10 +671,12 @@ export default function App() {
     let isCancelled = false;
 
     const timer = window.setTimeout(async () => {
-      if (planDirty) {
+      pendingPlanSyncTimerRef.current = null;
+      const latestPlanJson = JSON.stringify(morningPlan);
+      if (latestPlanJson !== lastSyncedPlanJsonRef.current) {
         try {
           await saveDailyPlan(activeDate, morningPlan);
-          lastSyncedPlanJsonRef.current = planJson;
+          lastSyncedPlanJsonRef.current = latestPlanJson;
         } catch (err) {
           console.log("saveDailyPlan deferred:", err);
         }
@@ -634,9 +694,14 @@ export default function App() {
       }
     }, 350);
 
+    pendingPlanSyncTimerRef.current = timer;
+
     return () => {
       isCancelled = true;
       window.clearTimeout(timer);
+      if (pendingPlanSyncTimerRef.current === timer) {
+        pendingPlanSyncTimerRef.current = null;
+      }
     };
   }, [morningPlan, userSettings, isLoaded, activeDate]);
 
