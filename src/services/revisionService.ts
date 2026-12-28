@@ -260,7 +260,8 @@ export async function queueAllDueRevisions(
         targetMins: rec.retentionBand === 'Very Weak' || rec.retentionBand === 'Weak' ? 45 : 30,
         mcqCount: rec.totalQuestionsSolved > 0 ? Math.min(45, rec.totalQuestionsSolved) : undefined,
         status: 'pending',
-        isScheduledRevision: true
+        isScheduledRevision: true,
+        manuallyQueued: true
       });
     }
   }
@@ -630,7 +631,8 @@ export async function queueTopicForToday(
             ...p,
             sessionType: 'Revise' as const,
             status: 'pending' as const,
-            isScheduledRevision: true
+            isScheduledRevision: true,
+            manuallyQueued: true
           }
         : p
     );
@@ -654,7 +656,8 @@ export async function queueTopicForToday(
     targetMins: group.averageRetention < 6 ? 45 : 30,
     mcqCount: group.totalMcqs > 0 ? Math.min(30, group.totalMcqs) : undefined,
     status: 'pending',
-    isScheduledRevision: true
+    isScheduledRevision: true,
+    manuallyQueued: true
   };
 
   const updated = [...currentPlan, newItem];
@@ -666,6 +669,131 @@ export async function queueTopicForToday(
     await saveDailyPlan(todayDateStr, updated, nextDismissed);
   } catch {}
   return updated;
+}
+
+/**
+ * Reconciles auto-scheduled revision tasks in a daily plan against the authoritative
+ * Revision schedule (`buildRevisionTopicGroups`):
+ * - Prunes stale auto-scheduled items (`sched-rev-*` that aren't completed or manually queued)
+ *   whose computed nextReviewDate is no longer today (e.g. due in the future).
+ * - Appends any topics genuinely due today that are not yet in the plan or dismissed.
+ */
+export function reconcileScheduledRevisionsInPlan(
+  basePlan: PlanItem[],
+  logsPool: LogItem[],
+  todayDateStr: string,
+  dismissedSet: Set<string> = new Set()
+): PlanItem[] {
+  try {
+    const groups = buildRevisionTopicGroups(logsPool, basePlan, todayDateStr);
+    const groupByExactKey = new Map<string, RevisionTopicGroup>();
+    const groupBySubjectTopic = new Map<string, RevisionTopicGroup>();
+
+    for (const g of groups) {
+      groupByExactKey.set(g.key, g);
+      const subTopKey = `${normalizeChapterKey(g.subject)}::${normalizeChapterKey(g.topic)}`;
+      if (!groupBySubjectTopic.has(subTopKey)) {
+        groupBySubjectTopic.set(subTopKey, g);
+      }
+    }
+
+    const findMatchingGroup = (
+      subject: string,
+      topic: string,
+      chapter?: string
+    ): RevisionTopicGroup | undefined => {
+      const exactKey = generateTopicKey(subject, topic, chapter);
+      if (exactKey && groupByExactKey.has(exactKey)) {
+        return groupByExactKey.get(exactKey);
+      }
+      const noChapKey = generateTopicKey(subject, topic);
+      if (noChapKey && groupByExactKey.has(noChapKey)) {
+        return groupByExactKey.get(noChapKey);
+      }
+      const subTopKey = `${normalizeChapterKey(subject)}::${normalizeChapterKey(topic)}`;
+      return groupBySubjectTopic.get(subTopKey);
+    };
+
+    let changed = false;
+    const filteredPlan = basePlan.filter(p => {
+      const isAutoScheduled = Boolean(
+        p.isScheduledRevision && p.id.startsWith('sched-rev-') && !p.manuallyQueued
+      );
+      if (!isAutoScheduled || p.status === 'completed') {
+        return true;
+      }
+
+      const revKey = buildPlanRevisionKey(p.subject, p.topic);
+      if (revKey && dismissedSet.has(revKey)) {
+        changed = true;
+        return false;
+      }
+
+      const matchedGroup = findMatchingGroup(p.subject, p.topic, p.chapter);
+      if (!matchedGroup || matchedGroup.nextReviewDate !== todayDateStr) {
+        changed = true;
+        return false;
+      }
+      return true;
+    });
+
+    const dueTodayGroups = groups.filter(
+      g => g.nextReviewDate === todayDateStr || g.urgency === 'Due Today'
+    );
+    const resultPlan = [...filteredPlan];
+
+    for (const group of dueTodayGroups) {
+      const revKey = buildPlanRevisionKey(group.subject, group.topic);
+      if (revKey && dismissedSet.has(revKey)) {
+        continue;
+      }
+
+      const subKey = normalizeChapterKey(group.subject);
+      const topKey = normalizeChapterKey(group.topic);
+
+      const alreadyInPlan = resultPlan.some(
+        p =>
+          normalizeChapterKey(p.subject) === subKey &&
+          normalizeChapterKey(p.topic) === topKey &&
+          p.sessionType === 'Revise'
+      );
+
+      if (!alreadyInPlan) {
+        const isAlreadyLoggedToday = logsPool.some(l => {
+          if (l.isMissed || l.sessionType !== 'Revise') return false;
+          const logDate =
+            l.dateKey && /^\d{4}-\d{2}-\d{2}$/.test(l.dateKey)
+              ? l.dateKey
+              : l.timestamp
+              ? getLocalDateString(0, new Date(l.timestamp))
+              : '';
+          return (
+            logDate === todayDateStr &&
+            normalizeChapterKey(l.subject) === subKey &&
+            normalizeChapterKey(l.topic || l.chapter) === topKey
+          );
+        });
+
+        resultPlan.push({
+          id: `sched-rev-${nanoid(8)}`,
+          timestamp: Date.now(),
+          subject: group.subject,
+          topic: group.topic,
+          chapter: group.chapter,
+          sessionType: 'Revise',
+          targetMins: group.averageRetention < 6 ? 45 : 30,
+          status: isAlreadyLoggedToday ? 'completed' : 'pending',
+          isScheduledRevision: true
+        });
+        changed = true;
+      }
+    }
+
+    return changed ? resultPlan : basePlan;
+  } catch (err) {
+    console.warn('Error reconciling scheduled revisions:', err);
+    return basePlan;
+  }
 }
 
 export async function deleteIndividualSession(

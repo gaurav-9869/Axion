@@ -15,6 +15,7 @@ export interface PlanItem {
   chapter?: string;
   mcqCount?: number;
   isScheduledRevision?: boolean;
+  manuallyQueued?: boolean;
 }
 
 export interface LogItem {

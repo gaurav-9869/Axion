@@ -277,17 +277,16 @@ async function startServer() {
     return true;
   }
 
-  function getResolvedApiKey(req: express.Request): string {
-    const headerKey = req.headers["x-gemini-api-key"] as string | undefined;
-    if (isValidKey(headerKey)) {
-      return headerKey!.replace(/^["']|["']$/g, "").trim();
-    }
+  let cachedDiskKey: string | null = null;
+  function readDiskFallbackKey(): string {
+    if (cachedDiskKey !== null) return cachedDiskKey;
     try {
       if (fs.existsSync("/app/.dev.env.json")) {
         const devEnv = JSON.parse(fs.readFileSync("/app/.dev.env.json", "utf8"));
         const cand = devEnv.GEMINI_API_KEY || devEnv.GOOGLE_API_KEY || devEnv.API_KEY;
         if (isValidKey(cand)) {
-          return String(cand).trim();
+          cachedDiskKey = String(cand).trim();
+          return cachedDiskKey;
         }
       }
     } catch {}
@@ -297,20 +296,30 @@ async function startServer() {
         const envContent = fs.readFileSync(localEnvPath, "utf8");
         const match = envContent.match(/GEMINI_API_KEY=(.+)/);
         if (match && isValidKey(match[1])) {
-          return match[1].replace(/^["']|["']$/g, "").trim();
+          cachedDiskKey = match[1].replace(/^["']|["']$/g, "").trim();
+          return cachedDiskKey;
         }
       }
     } catch {}
 
     const envKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.API_KEY || "";
-    if (isValidKey(envKey)) {
-      return envKey.replace(/^["']|["']$/g, "").trim();
-    }
-    return "";
+    cachedDiskKey = isValidKey(envKey) ? envKey.replace(/^["']|["']$/g, "").trim() : "";
+    return cachedDiskKey;
   }
 
+  function getResolvedApiKey(req: express.Request): string {
+    const headerKey = req.headers["x-gemini-api-key"] as string | undefined;
+    if (isValidKey(headerKey)) {
+      return headerKey!.replace(/^["']|["']$/g, "").trim();
+    }
+    return readDiskFallbackKey();
+  }
+
+  const aiClientCache = new Map<string, GoogleGenAI>();
   function createAiClient(apiKey: string) {
-    return new GoogleGenAI({
+    const cached = aiClientCache.get(apiKey);
+    if (cached) return cached;
+    const client = new GoogleGenAI({
       apiKey,
       apiVersion: "v1beta",
       httpOptions: {
@@ -320,6 +329,12 @@ async function startServer() {
         }
       }
     });
+    if (aiClientCache.size >= 24) {
+      const oldestKey = aiClientCache.keys().next().value;
+      if (oldestKey) aiClientCache.delete(oldestKey);
+    }
+    aiClientCache.set(apiKey, client);
+    return client;
   }
 
   function validatePrompt(prompt: unknown): string | null {
@@ -470,6 +485,12 @@ async function startServer() {
         return res.status(400).json({ code: "INVALID_PROMPT", error: "Invalid or oversized prompt." });
       }
 
+      const fastMode = Boolean(req.body?.fastMode);
+      const systemInstruction =
+        typeof req.body?.systemInstruction === "string" && req.body.systemInstruction.trim().length > 0
+          ? req.body.systemInstruction.trim().slice(0, 12000)
+          : undefined;
+
       const ai = createAiClient(apiKey);
 
       const startStreamingResponse = () => {
@@ -477,14 +498,19 @@ async function startServer() {
           res.setHeader("Content-Type", "text/event-stream");
           res.setHeader("Cache-Control", "no-cache");
           res.setHeader("Connection", "keep-alive");
+          res.setHeader("X-Accel-Buffering", "no");
           res.flushHeaders?.();
         }
       };
 
+      const streamPrimaryModel = fastMode ? FALLBACK_GEMINI_MODEL : "gemini-helium";
+      const streamSecondaryModel = fastMode ? "gemini-helium" : FALLBACK_GEMINI_MODEL;
+
       try {
         const fastStream = await ai.interactions.create({
-          model: "gemini-helium",
+          model: streamPrimaryModel,
           input: prompt,
+          ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
           generation_config: { thinking_level: "minimal" },
           stream: true,
           store: false
@@ -512,8 +538,12 @@ async function startServer() {
         let responseStream;
         try {
           responseStream = await ai.models.generateContentStream({
-            model: FALLBACK_GEMINI_MODEL,
-            contents: prompt
+            model: streamSecondaryModel,
+            contents: prompt,
+            config: {
+              ...(systemInstruction ? { systemInstruction } : {}),
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL }
+            }
           });
         } catch (fallbackErr: any) {
           if (!shouldFallbackModel(fallbackErr)) {
@@ -523,6 +553,7 @@ async function startServer() {
             model: PRIMARY_GEMINI_MODEL,
             contents: prompt,
             config: {
+              ...(systemInstruction ? { systemInstruction } : {}),
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
             }
           });

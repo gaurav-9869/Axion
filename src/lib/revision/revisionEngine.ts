@@ -179,8 +179,8 @@ export function buildTopicHistories(
 
   for (const log of logs) {
     if (!log) continue;
-    // Exercise sessions do not schedule or advance subsequent revisions
-    if (log.sessionType === 'Exercise') continue;
+    // Exercise and missed placeholder logs do not schedule or advance subsequent revisions
+    if (log.isMissed || log.sessionType === 'Exercise') continue;
     const cleanTopic = normalizeChapterText(log.topic);
     const cleanChapter = normalizeChapterText(log.chapter);
     // Reject completely nameless records so they never spawn duplicate ghost entries

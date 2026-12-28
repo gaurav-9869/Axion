@@ -408,11 +408,19 @@ export async function generateWithGemini(
   }
 }
 
+export interface StreamOptions {
+  fastMode?: boolean;
+  systemInstruction?: string;
+}
+
 async function* streamDirectV1Beta(
   prompt: string,
-  apiKey: string
+  apiKey: string,
+  options: StreamOptions = {}
 ): AsyncGenerator<string, void, unknown> {
-  const modelsToTry = ['gemini-helium', FALLBACK_GEMINI_MODEL];
+  const modelsToTry = options.fastMode
+    ? [FALLBACK_GEMINI_MODEL, 'gemini-helium']
+    : ['gemini-helium', FALLBACK_GEMINI_MODEL];
   let lastStatus = 500;
   let lastMessage = '';
 
@@ -421,9 +429,12 @@ async function* streamDirectV1Beta(
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`;
     const body: Record<string, any> = {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      ...(model === 'gemini-helium'
-        ? { generationConfig: { thinkingConfig: { thinkingLevel: 'MINIMAL' } } }
-        : {})
+      ...(options.systemInstruction
+        ? { systemInstruction: { parts: [{ text: options.systemInstruction }] } }
+        : {}),
+      generationConfig: {
+        thinkingConfig: { thinkingLevel: 'MINIMAL' }
+      }
     };
 
     const res = await fetch(url, {
@@ -492,32 +503,55 @@ async function* streamDirectV1Beta(
 /**
  * Server-side streaming utility via Server-Sent Events (SSE), with true SSE streaming fallback on static hosts.
  */
-export async function* streamWithGemini(prompt: string): AsyncGenerator<string, void, unknown> {
+export async function* streamWithGemini(
+  prompt: string,
+  options: StreamOptions = {}
+): AsyncGenerator<string, void, unknown> {
   const activeUid = auth.currentUser?.uid || null;
-  if (activeUid && !inMemorySessionKey && inMemoryKeyLoadedForUid !== activeUid) {
-    await loadGeminiKeyFromFirestore(activeUid);
-  }
-
   const isKnownStaticHost =
     typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io');
 
-  if (!isKnownStaticHost) {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json'
-    };
-    if (inMemorySessionKey) {
-      headers['x-gemini-api-key'] = inMemorySessionKey;
-    }
+  if (isKnownStaticHost && activeUid && !inMemorySessionKey && inMemoryKeyLoadedForUid !== activeUid) {
+    await loadGeminiKeyFromFirestore(activeUid);
+  }
 
-    let res: Response | null = null;
-    try {
-      res = await fetch('/api/gemini/stream', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ prompt })
-      });
-    } catch {
-      res = null;
+  if (!isKnownStaticHost) {
+    const attemptProxyStream = async (keyToUse: string): Promise<Response | null> => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json'
+      };
+      if (keyToUse) {
+        headers['x-gemini-api-key'] = keyToUse;
+      }
+      try {
+        return await fetch('/api/gemini/stream', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            prompt,
+            fastMode: Boolean(options.fastMode),
+            ...(options.systemInstruction ? { systemInstruction: options.systemInstruction } : {})
+          })
+        });
+      } catch {
+        return null;
+      }
+    };
+
+    let res = await attemptProxyStream(inMemorySessionKey);
+
+    // Only wait on Firestore key lookup if the server reported MISSING_KEY and we haven't checked yet
+    if (
+      res &&
+      res.status === 401 &&
+      activeUid &&
+      !inMemorySessionKey &&
+      inMemoryKeyLoadedForUid !== activeUid
+    ) {
+      const loadedKey = await loadGeminiKeyFromFirestore(activeUid);
+      if (loadedKey) {
+        res = await attemptProxyStream(loadedKey);
+      }
     }
 
     const contentType = res?.headers.get('content-type') || '';
@@ -563,6 +597,10 @@ export async function* streamWithGemini(prompt: string): AsyncGenerator<string, 
     }
   }
 
+  if (!inMemorySessionKey && activeUid && inMemoryKeyLoadedForUid !== activeUid) {
+    await loadGeminiKeyFromFirestore(activeUid);
+  }
+
   if (!inMemorySessionKey) {
     if (!auth.currentUser) {
       throw new Error('Sign in with Google and save your Gemini API key in Settings > Gemini API.');
@@ -570,7 +608,7 @@ export async function* streamWithGemini(prompt: string): AsyncGenerator<string, 
     throw new Error('Missing Gemini API key. Open Settings > Gemini API to save your key.');
   }
 
-  yield* streamDirectV1Beta(prompt, inMemorySessionKey);
+  yield* streamDirectV1Beta(prompt, inMemorySessionKey, options);
 }
 
 /**

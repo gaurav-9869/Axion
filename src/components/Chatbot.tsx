@@ -378,53 +378,49 @@ export default function Chatbot({
         } catch {}
       }
 
-      // Multi-Turn Context Buffer (retaining recent conversation turns compactly)
-      const multiTurnBuffer = updatedMessages
-        .slice(-8)
+      const isMinimalMode = contextFilter.mode === 'minimal';
+
+      // Build compact prior-turn buffer (excluding current userMsg to avoid duplicating it)
+      const priorMessages = isMinimalMode ? messages.slice(-2) : messages.slice(-6);
+      const maxTurnLen = isMinimalMode ? 240 : 380;
+      const multiTurnBuffer = priorMessages
         .map(m => {
-          const text = m.content.length > 600 ? `${m.content.slice(0, 600)}...` : m.content;
+          const text = m.content.length > maxTurnLen ? `${m.content.slice(0, maxTurnLen)}...` : m.content;
           return `${m.role === 'user' ? 'User' : 'Assistant'}: ${text}`;
         })
         .join('\n');
 
-      let systemPrompt: string;
-      if (contextFilter.mode === 'minimal') {
-        systemPrompt = `You are Axion Assistant, a fast, helpful academic study companion.
-Active Date: ${todayStr}
-
-Recent Chat:
-${multiTurnBuffer}
-
-Respond concisely and clearly. Format math cleanly if needed.
-User Message: ${userMsg}`;
+      let systemInstruction: string;
+      let userPrompt: string;
+      if (isMinimalMode) {
+        systemInstruction =
+          'You are Axion Assistant, a fast, helpful academic study companion. Reply concisely and clearly. Format math cleanly if needed.';
+        userPrompt = multiTurnBuffer ? `Recent Chat:\n${multiTurnBuffer}\n\nUser: ${userMsg}` : userMsg;
       } else {
         const workspaceContext =
           contextFilter.mode === 'overview'
             ? buildWorkspaceOverviewContext(freshLogs, freshPlan, todayStr)
             : buildFilteredSessionContext(freshLogs, freshPlan, todayStr, contextFilter);
 
-        systemPrompt = `You are Axion Assistant, a fast, accurate academic study companion.
-Active Date: ${todayStr}
-
-${workspaceContext}
-
-Recent Chat:
-${multiTurnBuffer}
-
+        systemInstruction = `You are Axion Assistant, a fast, accurate academic study companion. Active Date: ${todayStr}.
 Rules:
-- Ground all session counts, dates, MCQs, retention, and progress answers strictly in the scoped workspace data above.
+- Ground all session counts, dates, MCQs, retention, and progress answers strictly in the scoped workspace data provided.
 - Study and Revise sessions advance spaced repetition; Exercise sessions track practice & errors only and never schedule revisions.
-- If the user asks to log a session or plan tasks, include a JSON command block wrapped in :::{"operations":[...]}::: where each operation has:
-{"command":"add_log"|"add_plan"|"schedule_revision","date":"${selectedDate}","subject":"phys"|"chem"|"math"|"bio","chapter":"...","topic":"...","sessionType":"Study"|"Revise"|"Exercise","activeMins":45,"targetMins":45,"mcqCount":20,"retentionScore":8}
-- Format formulas cleanly and use concise markdown bullets or tables.
+- If the user asks to log a session or plan tasks, include a JSON command block wrapped in :::{"operations":[...]}::: where each operation has: {"command":"add_log"|"add_plan"|"schedule_revision","date":"${selectedDate}","subject":"phys"|"chem"|"math"|"bio","chapter":"...","topic":"...","sessionType":"Study"|"Revise"|"Exercise","activeMins":45,"targetMins":45,"mcqCount":20,"retentionScore":8}
+- Format formulas cleanly and use concise markdown bullets or tables.`;
 
-Current User Message: ${userMsg}`;
+        userPrompt = `${workspaceContext}
+
+${multiTurnBuffer ? `Recent Chat:\n${multiTurnBuffer}\n\n` : ''}User: ${userMsg}`;
       }
 
       let rawAiText = '';
       let hasStreamedBubble = false;
 
-      for await (const chunk of streamWithGemini(systemPrompt)) {
+      for await (const chunk of streamWithGemini(userPrompt, {
+        fastMode: isMinimalMode,
+        systemInstruction
+      })) {
         if (!chunk) continue;
         rawAiText += chunk;
         const previewText = stripStreamingCommandPreview(rawAiText);
@@ -448,6 +444,8 @@ Current User Message: ${userMsg}`;
       const finalCommands =
         commands.length > 0
           ? commands
+          : isMinimalMode && !/\b(plan|schedule|log|studied|completed|done)\b/i.test(userMsg)
+          ? []
           : categorizeAndExtractOperations(userMsg, 'phys', selectedDate);
 
       let operationsExecuted: any[] = [];

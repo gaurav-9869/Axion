@@ -21,7 +21,7 @@ import Chatbot from './components/Chatbot';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { AxionIconSprite, AxIcon } from './components/AxionIcons';
 import { nanoid } from 'nanoid';
-import { generateAdaptiveRecommendations } from './lib/revision/revisionEngine';
+import { reconcileScheduledRevisionsInPlan } from './services/revisionService';
 import { auth, onAuthStateChanged } from './firebase';
 import { 
   getDailyPlan, 
@@ -39,7 +39,6 @@ import {
   getCachedRecentLogsSync,
   getCachedUserSettingsSync,
   getCachedDismissedRevisionsSync,
-  buildPlanRevisionKey,
   cacheRecentLogsLocally
 } from './services/dbService';
 import { syncDailyMasterBlocksToCalendar } from './services/calendarService';
@@ -144,6 +143,7 @@ export default function App() {
 
   const [isLoaded, setIsLoaded] = useState(false);
   const [isLoadingHistoryChunks, setIsLoadingHistoryChunks] = useState(false);
+  const [intervalVersion, setIntervalVersion] = useState(0);
   const [profileImg, setProfileImg] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<any>(null);
 
@@ -380,6 +380,11 @@ export default function App() {
     };
     window.addEventListener('axion-profile-updated', handleProfileUpdated);
 
+    const handleIntervalsUpdated = () => {
+      setIntervalVersion(v => v + 1);
+    };
+    window.addEventListener('axion-intervals-updated', handleIntervalsUpdated);
+
     return () => {
       window.removeEventListener('axion-log-deleted', handleLogDeleted);
       window.removeEventListener('axion-log-created', handleLogCreated);
@@ -391,6 +396,7 @@ export default function App() {
       window.removeEventListener('axion-revision-dismissed', handleRevisionDismissed);
       window.removeEventListener('axion-revision-undismissed', handleRevisionUndismissed);
       window.removeEventListener('axion-profile-updated', handleProfileUpdated);
+      window.removeEventListener('axion-intervals-updated', handleIntervalsUpdated);
     };
   }, [activeDate]);
 
@@ -426,67 +432,6 @@ export default function App() {
     let isCancelled = false;
     setIsLoaded(false);
     setIsLoadingHistoryChunks(false);
-
-    const mergeDueRevisionsIntoPlan = (
-      basePlan: PlanItem[],
-      logsPool: LogItem[],
-      dismissedSet: Set<string> = dismissedRevisionsRef.current
-    ): PlanItem[] => {
-      try {
-        const recommendations = generateAdaptiveRecommendations(logsPool, activeDate);
-        const dueTodayRecs = recommendations.filter(
-          r => r.urgency === 'due_today' || r.targetReviewDate === activeDate
-        );
-
-        let added: PlanItem[] | null = null;
-        dueTodayRecs.forEach(rec => {
-          const revKey = buildPlanRevisionKey(rec.subject, rec.topic);
-          if (revKey && dismissedSet.has(revKey)) {
-            return;
-          }
-
-          const listToCheck = added || basePlan;
-          const alreadyInPlan = listToCheck.some(
-            p =>
-              p.subject === rec.subject &&
-              p.topic.toLowerCase() === rec.topic.toLowerCase() &&
-              p.sessionType === 'Revise'
-          );
-
-          if (!alreadyInPlan) {
-            const isAlreadyLoggedToday = logsPool.some(l => {
-              const isToday = l.timestamp
-                ? getLocalDateString(0, new Date(l.timestamp)) === activeDate
-                : l.nextReviewDate === activeDate;
-              return (
-                isToday &&
-                l.sessionType === 'Revise' &&
-                l.subject === rec.subject &&
-                l.topic.toLowerCase() === rec.topic.toLowerCase()
-              );
-            });
-
-            if (!added) added = [...basePlan];
-            added.push({
-              id: `sched-rev-${nanoid(8)}`,
-              timestamp: Date.now(),
-              subject: rec.subject as any,
-              topic: rec.topic,
-              chapter: rec.chapter,
-              sessionType: 'Revise',
-              targetMins: rec.retentionBand === 'Very Weak' || rec.retentionBand === 'Weak' ? 45 : 30,
-              status: isAlreadyLoggedToday ? 'completed' : 'pending',
-              isScheduledRevision: true
-            });
-          }
-        });
-
-        return added || basePlan;
-      } catch (err) {
-        console.warn("Error calculating today's scheduled revisions:", err);
-        return basePlan;
-      }
-    };
 
     async function initializeData() {
       try {
@@ -528,11 +473,16 @@ export default function App() {
           cacheRecentLogsLocally(accumulatedLogs);
         }
 
-        const initialPlan = mergeDueRevisionsIntoPlan(
-          [...basePlan],
-          accumulatedLogs,
-          dismissedRevisionsRef.current
-        );
+        // Only run auto-schedule reconciliation in Phase 1 if full log history is already loaded;
+        // otherwise wait until Phase 2 finishes loading older sessions so partial logs never mis-schedule topics.
+        const initialPlan = recentPage.hasMore
+          ? basePlan
+          : reconcileScheduledRevisionsInPlan(
+              basePlan,
+              accumulatedLogs,
+              activeDate,
+              dismissedRevisionsRef.current
+            );
 
         if (settings) {
           let resolvedWallpaper =
@@ -627,9 +577,6 @@ export default function App() {
             if (page.logs.length > 0) {
               accumulatedLogs = deduplicateLogs([...accumulatedLogs, ...page.logs]);
               setLoggedSessions(prev => deduplicateLogs([...prev, ...page.logs]));
-              setMorningPlan(prev =>
-                mergeDueRevisionsIntoPlan(prev, accumulatedLogs, dismissedRevisionsRef.current)
-              );
             } else if (accumulatedLogs.length === 0) {
               setLoggedSessions([]);
             }
@@ -640,6 +587,14 @@ export default function App() {
           }
 
           if (!isCancelled) {
+            setMorningPlan(prev =>
+              reconcileScheduledRevisionsInPlan(
+                prev,
+                accumulatedLogs,
+                activeDate,
+                dismissedRevisionsRef.current
+              )
+            );
             setIsLoadingHistoryChunks(false);
           }
         }
@@ -657,6 +612,19 @@ export default function App() {
       isCancelled = true;
     };
   }, [activeDate, currentUser]);
+
+  // Keep Tracker's auto-scheduled revisions synchronized with Revision schedule once full history is loaded
+  useEffect(() => {
+    if (!isLoaded || isLoadingHistoryChunks) return;
+    setMorningPlan(prev =>
+      reconcileScheduledRevisionsInPlan(
+        prev,
+        loggedSessions,
+        activeDate,
+        dismissedRevisionsRef.current
+      )
+    );
+  }, [isLoaded, isLoadingHistoryChunks, loggedSessions, intervalVersion, activeDate]);
 
   useEffect(() => {
     if (!isLoaded) return;

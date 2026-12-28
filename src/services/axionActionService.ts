@@ -835,6 +835,7 @@ export async function scheduleAdaptiveRevisionToPlan(
     chapter: chapter?.trim() || undefined,
     sessionType: 'Revise',
     isScheduledRevision: true,
+    manuallyQueued: true,
     targetMins: targetMins || 30,
     status: 'pending'
   };
