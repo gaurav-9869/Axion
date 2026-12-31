@@ -92,6 +92,7 @@ export interface UserSettings {
   panelAlpha?: number;
   bgBrightness?: number;
   bgGlowEnabled?: boolean;
+  chatHistoryEnabled?: boolean;
 }
 
 export interface SubjectConfig {
@@ -454,6 +455,7 @@ export interface DailyChatThread {
   dateKey: string;
   updatedAt?: number;
   summary: string;
+  messageCount?: number;
 }
 
 

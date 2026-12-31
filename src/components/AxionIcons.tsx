@@ -172,6 +172,11 @@ export function AxionIconSprite() {
           <path d="M4.5 15.5v2.5a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-2.5" />
           <path d="M12 15V4.5M8.5 8L12 4.5 15.5 8" />
         </symbol>
+        <symbol id="ax-history" viewBox="0 0 24 24">
+          <path d="M4 12a8 8 0 1 0 2.3-5.6L4 8.5" />
+          <path d="M4 4.5v4h4" />
+          <path d="M12 8v4l2.8 1.8" />
+        </symbol>
       </defs>
     </svg>
   );

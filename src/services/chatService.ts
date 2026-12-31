@@ -7,6 +7,8 @@ import {
   setDoc,
   getDoc,
   getDocs,
+  deleteDoc,
+  writeBatch,
   query,
   where,
   orderBy,
@@ -887,6 +889,21 @@ export async function getWorkspaceContext(uid: string, todayStr: string): Promis
 
 const LOCAL_CHAT_PREFIX = 'axion_daily_chat_';
 const LOCAL_CLEAR_TS_PREFIX = 'axion_chat_cleared_at_';
+const LOCAL_HISTORY_ENABLED_KEY = 'axion_chat_history_enabled';
+
+export function isChatHistoryEnabled(): boolean {
+  try {
+    return localStorage.getItem(LOCAL_HISTORY_ENABLED_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function setChatHistoryEnabledLocally(enabled: boolean): void {
+  try {
+    localStorage.setItem(LOCAL_HISTORY_ENABLED_KEY, String(enabled));
+  } catch {}
+}
 
 export const WELCOME_ASSISTANT_MESSAGE: DailyChatMessage = {
   id: 'welcome-msg',
@@ -993,6 +1010,7 @@ export async function getDailyChatMessages(
 /**
  * Persists a single chat message to `users/{uid}/dailyChats/{dateKey}/messages/{messageId}`
  * and updates the parent `users/{uid}/dailyChats/{dateKey}` document metadata.
+ * Respects the Chat History setting — skips persistence when disabled.
  */
 export async function saveDailyChatMessage(
   dateKey: string,
@@ -1018,6 +1036,10 @@ export async function saveDailyChatMessage(
     diagramData: input.diagramData
   };
 
+  if (!isChatHistoryEnabled()) {
+    return msg;
+  }
+
   // 1. Update local cache immediately
   const existingLocal = getLocalMessages(dateKey);
   const updatedLocal = [...existingLocal, msg];
@@ -1026,15 +1048,14 @@ export async function saveDailyChatMessage(
   // 2. Persist to Firestore under `users/{uid}/dailyChats/{dateKey}`
   if (auth.currentUser) {
     const uid = auth.currentUser.uid;
-    const parentPath = `users/${uid}/dailyChats/${dateKey}`;
     const msgPath = `users/${uid}/dailyChats/${dateKey}/messages/${msg.id}`;
 
     try {
       const snippet =
         summaryOverride ||
         (msg.sender === 'user'
-          ? `Last query: ${msg.text.slice(0, 80)}`
-          : msg.text.replace(/[#*_`]/g, '').slice(0, 90));
+          ? `You: ${msg.text.slice(0, 80)}`
+          : msg.text.replace(/[#*_`>|]/g, '').trim().slice(0, 90));
 
       const parentRef = doc(db, 'users', uid, 'dailyChats', dateKey);
       await setDoc(
@@ -1042,6 +1063,7 @@ export async function saveDailyChatMessage(
         cleanUndefined({
           dateKey,
           updatedAt: serverTimestamp(),
+          messageCount: updatedLocal.length,
           summary: snippet
         }),
         { merge: true }
@@ -1062,36 +1084,57 @@ export async function saveDailyChatMessage(
 }
 
 /**
- * Lists available daily chat threads (combining recent 7 days and stored threads in Firestore).
+ * Lists all saved daily chat threads (combining non-empty local threads and stored threads in Firestore),
+ * sorted newest first.
  */
 export async function getAvailableChatDates(): Promise<DailyChatThread[]> {
   const threadsMap = new Map<string, DailyChatThread>();
 
-  // Always populate the last 7 days so the user can jump to recent days easily
-  for (let i = 0; i < 7; i++) {
-    const dk = getLocalDateString(-i);
-    const localMsgs = getLocalMessages(dk);
-    const lastMsg = localMsgs[localMsgs.length - 1];
-    threadsMap.set(dk, {
-      dateKey: dk,
-      summary: lastMsg ? lastMsg.text.replace(/[#*_`]/g, '').slice(0, 60) : i === 0 ? "Today's Workspace" : 'No messages yet'
-    });
-  }
+  // 1. Collect all non-empty local chat keys
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(LOCAL_CHAT_PREFIX)) continue;
+      const dk = key.slice(LOCAL_CHAT_PREFIX.length);
+      if (!dk) continue;
+      const localMsgs = getLocalMessages(dk);
+      if (localMsgs.length === 0) continue;
+      const lastMsg = localMsgs[localMsgs.length - 1];
+      const firstUser = localMsgs.find(m => m.sender === 'user');
+      const snippetSource = firstUser ? firstUser.text : lastMsg.text;
+      threadsMap.set(dk, {
+        dateKey: dk,
+        updatedAt: lastMsg.timestamp || Date.now(),
+        messageCount: localMsgs.length,
+        summary: snippetSource.replace(/[#*_`>|]/g, '').trim().slice(0, 80) || 'Saved conversation'
+      });
+    }
+  } catch {}
 
+  // 2. Merge Firestore dailyChats threads
   if (auth.currentUser) {
     const uid = auth.currentUser.uid;
     try {
       const chatsCol = collection(db, 'users', uid, 'dailyChats');
-      const snap = await getDocs(query(chatsCol, limitQuery(30)));
+      const snap = await getDocs(query(chatsCol, limitQuery(60)));
       snap.docs.forEach(d => {
         const data = d.data() as any;
         const dk = data.dateKey || d.id;
-        if (dk) {
-          threadsMap.set(dk, {
-            dateKey: dk,
-            summary: data.summary || 'Saved conversation'
-          });
-        }
+        if (!dk) return;
+        const updatedMs =
+          typeof data.updatedAt === 'number'
+            ? data.updatedAt
+            : data.updatedAt && typeof data.updatedAt.toMillis === 'function'
+            ? data.updatedAt.toMillis()
+            : undefined;
+        const existing = threadsMap.get(dk);
+        threadsMap.set(dk, {
+          dateKey: dk,
+          updatedAt: updatedMs ?? existing?.updatedAt,
+          messageCount:
+            typeof data.messageCount === 'number' ? data.messageCount : existing?.messageCount,
+          summary: (data.summary && String(data.summary).trim()) || existing?.summary || 'Saved conversation'
+        });
       });
     } catch (err) {
       console.warn('getAvailableChatDates Firestore notice:', err);
@@ -1099,6 +1142,74 @@ export async function getAvailableChatDates(): Promise<DailyChatThread[]> {
   }
 
   return Array.from(threadsMap.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+}
+
+/**
+ * Deletes a single day's chat thread from both localStorage and Firestore (`users/{uid}/dailyChats/{dateKey}` + messages).
+ */
+export async function deleteDailyChatThread(dateKey: string): Promise<void> {
+  if (!dateKey) return;
+
+  try {
+    localStorage.removeItem(`${LOCAL_CHAT_PREFIX}${dateKey}`);
+    localStorage.removeItem(`${LOCAL_CLEAR_TS_PREFIX}${dateKey}`);
+  } catch {}
+
+  if (auth.currentUser) {
+    const uid = auth.currentUser.uid;
+    const basePath = `users/${uid}/dailyChats/${dateKey}`;
+    try {
+      const msgsRef = collection(db, 'users', uid, 'dailyChats', dateKey, 'messages');
+      while (true) {
+        const snap = await getDocs(query(msgsRef, limitQuery(350)));
+        if (snap.empty) break;
+        const batch = writeBatch(db);
+        snap.docs.forEach(d => batch.delete(d.ref));
+        await batch.commit();
+        if (snap.size < 350) break;
+      }
+      await deleteDoc(doc(db, 'users', uid, 'dailyChats', dateKey));
+    } catch (error) {
+      try {
+        handleFirestoreError(error, OperationType.DELETE, basePath);
+      } catch (errInfo) {
+        console.warn('Handled Firestore delete exception in deleteDailyChatThread:', errInfo);
+      }
+    }
+  }
+}
+
+/**
+ * Clears all saved daily chat threads from both localStorage and Firestore.
+ */
+export async function deleteAllDailyChatThreads(): Promise<void> {
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && (key.startsWith(LOCAL_CHAT_PREFIX) || key.startsWith(LOCAL_CLEAR_TS_PREFIX))) {
+        keysToRemove.push(key);
+      }
+    }
+    keysToRemove.forEach(k => localStorage.removeItem(k));
+  } catch {}
+
+  if (auth.currentUser) {
+    const uid = auth.currentUser.uid;
+    try {
+      const chatsCol = collection(db, 'users', uid, 'dailyChats');
+      const snap = await getDocs(query(chatsCol, limitQuery(100)));
+      for (const chatDoc of snap.docs) {
+        await deleteDailyChatThread(chatDoc.id);
+      }
+    } catch (error) {
+      try {
+        handleFirestoreError(error, OperationType.DELETE, `users/${uid}/dailyChats`);
+      } catch (errInfo) {
+        console.warn('Handled Firestore delete exception in deleteAllDailyChatThreads:', errInfo);
+      }
+    }
+  }
 }
 
 // ── High-Capacity Multi-Action Batch Execution Engine ─────────────────

@@ -29,6 +29,10 @@ import {
   loadLocalWallpaperSync,
   loadLocalWallpaperAsync
 } from '../utils/wallpaperPalette';
+import {
+  deleteAllDailyChatThreads,
+  setChatHistoryEnabledLocally
+} from '../services/chatService';
 
 interface Props {
   userSettings: UserSettings;
@@ -135,6 +139,10 @@ export default function Settings({
     setUserSettings(prev => ({ ...prev, activeSubjects: updated.map(s => s.id) }));
     await syncSubjectsToFirestore(updated);
   };
+
+  const [confirmClearChats, setConfirmClearChats] = useState(false);
+  const [clearingChatsBusy, setClearingChatsBusy] = useState(false);
+  const [chatHistoryFeedback, setChatHistoryFeedback] = useState<string | null>(null);
 
   // Wallpaper & Extracted Palette State
   const [selectedPresetId, setSelectedPresetId] = useState<string>(() => {
@@ -496,6 +504,38 @@ export default function Settings({
       }
     } finally {
       setIsTestingAudio(false);
+    }
+  };
+
+  // Toggle Chatbot Conversation History saving
+  const toggleChatHistory = () => {
+    const nextVal = userSettings.chatHistoryEnabled === false ? true : false;
+    setChatHistoryEnabledLocally(nextVal);
+    setUserSettings(prev => ({ ...prev, chatHistoryEnabled: nextVal }));
+    audioManager.playToggle();
+  };
+
+  // Clear all stored Chatbot History (with inline two-step confirmation)
+  const handleClearAllChatHistory = async () => {
+    if (clearingChatsBusy) return;
+    if (!confirmClearChats) {
+      sound.playClick();
+      setConfirmClearChats(true);
+      return;
+    }
+    setClearingChatsBusy(true);
+    setChatHistoryFeedback(null);
+    try {
+      await deleteAllDailyChatThreads();
+      setConfirmClearChats(false);
+      setChatHistoryFeedback('Cleared');
+      window.dispatchEvent(new CustomEvent('axion-chat-history-cleared'));
+      sound.playSuccess();
+    } catch {
+      sound.playError();
+      setChatHistoryFeedback('Failed');
+    } finally {
+      setClearingChatsBusy(false);
     }
   };
 
@@ -1308,12 +1348,12 @@ export default function Settings({
         </section>
       </div>
 
-      {/* 4. GEMINI API KEY (Owner-Protected Firestore Vault, Memory-Only Runtime) */}
+      {/* 4. ASSISTANT CHAT HISTORY & GEMINI API KEY */}
       <section className="axion-surface-l1 p-5 sm:p-6 md:p-7 flex flex-col gap-5">
         <div className="flex items-center justify-between border-b ax-border-subtle pb-4">
           <div className="flex items-center gap-2.5">
             <AxIcon name="chat" className="w-5 h-5 ax-text" />
-            <h2 className="text-lg font-bold tracking-tight ax-text">Gemini API</h2>
+            <h2 className="text-lg font-bold tracking-tight ax-text">Assistant & Gemini API</h2>
           </div>
           <div className="flex items-center gap-2">
             {!isSignedIn && (
@@ -1332,6 +1372,82 @@ export default function Settings({
                 {apiKeyStatus.text}
               </span>
             )}
+          </div>
+        </div>
+
+        {/* Chat History Toggle + Clear All */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="axion-surface-l2 p-4 flex items-center justify-between gap-3">
+            <div className="flex flex-col gap-0.5">
+              <span className="text-xs font-semibold ax-text">Chat History</span>
+              <span className="text-[11px] ax-text-muted">
+                {userSettings.chatHistoryEnabled !== false
+                  ? 'Save daily assistant conversations'
+                  : 'Off — new chats stay temporary'}
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={userSettings.chatHistoryEnabled !== false}
+              aria-label="Chat History"
+              onClick={toggleChatHistory}
+              className={`w-12 h-6 rounded-full p-1 cursor-pointer flex items-center border ax-border-glass shrink-0 ${
+                userSettings.chatHistoryEnabled !== false ? 'justify-end' : 'justify-start'
+              }`}
+              style={{
+                backgroundColor:
+                  userSettings.chatHistoryEnabled !== false
+                    ? 'var(--accent-primary)'
+                    : 'var(--surface-well-bg)'
+              }}
+            >
+              <span className="w-4 h-4 rounded-full bg-white shadow" />
+            </button>
+          </div>
+
+          <div className="axion-surface-l2 p-4 flex items-center justify-between gap-3">
+            <div className="flex flex-col gap-0.5">
+              <span className="text-xs font-semibold ax-text">Stored Chats</span>
+              <span className="text-[11px] ax-text-muted">
+                {chatHistoryFeedback === 'Cleared'
+                  ? 'All saved chats removed'
+                  : chatHistoryFeedback === 'Failed'
+                  ? 'Could not clear all chats'
+                  : 'Delete all saved assistant threads'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {confirmClearChats && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playClick();
+                    setConfirmClearChats(false);
+                  }}
+                  disabled={clearingChatsBusy}
+                  className="ax-pressable ax-well-chip px-3 py-2 min-h-[40px] rounded-xl text-xs font-semibold ax-text-secondary cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleClearAllChatHistory}
+                disabled={clearingChatsBusy}
+                className={`ax-pressable px-3.5 py-2 min-h-[40px] rounded-xl text-xs font-semibold border cursor-pointer disabled:opacity-50 ${
+                  confirmClearChats
+                    ? 'bg-rose-500/20 border-rose-500/40 ax-status-rose'
+                    : 'ax-well-chip ax-border-glass ax-text hover:ax-status-rose'
+                }`}
+              >
+                {clearingChatsBusy
+                  ? 'Clearing...'
+                  : confirmClearChats
+                  ? 'Confirm Delete'
+                  : 'Clear Chats'}
+              </button>
+            </div>
           </div>
         </div>
 

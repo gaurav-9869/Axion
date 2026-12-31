@@ -812,6 +812,10 @@ export async function saveUserSettings(settings: UserSettings): Promise<void> {
   // 1. Save compact settings locally (no quota overflow from large data URLs)
   try {
     localStorage.setItem('pcbm_settings', JSON.stringify(compactSettings));
+    localStorage.setItem(
+      'axion_chat_history_enabled',
+      String(compactSettings.chatHistoryEnabled !== false)
+    );
   } catch (err) {
     console.error("Local saveUserSettings failed:", err);
   }
@@ -866,6 +870,9 @@ export async function getUserSettings(): Promise<UserSettings | null> {
                 : resolvedWallpaper
           };
           localStorage.setItem('pcbm_settings', JSON.stringify(compact));
+          if (typeof merged.chatHistoryEnabled === 'boolean') {
+            localStorage.setItem('axion_chat_history_enabled', String(merged.chatHistoryEnabled));
+          }
         } catch {}
         return merged;
       }

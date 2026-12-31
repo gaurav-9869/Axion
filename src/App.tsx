@@ -137,7 +137,11 @@ export default function App() {
       glassBlur: cached?.glassBlur,
       panelAlpha: cached?.panelAlpha,
       bgBrightness: cached?.bgBrightness,
-      bgGlowEnabled: cached?.bgGlowEnabled
+      bgGlowEnabled: cached?.bgGlowEnabled,
+      chatHistoryEnabled:
+        cached?.chatHistoryEnabled !== undefined
+          ? cached.chatHistoryEnabled
+          : localStorage.getItem('axion_chat_history_enabled') !== 'false'
     };
   });
 
@@ -183,7 +187,13 @@ export default function App() {
     if (typeof userSettings.soundVolume === 'number' && Number.isFinite(userSettings.soundVolume)) {
       audioManager.volume = Math.max(0, Math.min(1, userSettings.soundVolume));
     }
-  }, [userSettings.uiSounds, userSettings.soundVolume]);
+    try {
+      localStorage.setItem(
+        'axion_chat_history_enabled',
+        String(userSettings.chatHistoryEnabled !== false)
+      );
+    } catch {}
+  }, [userSettings.uiSounds, userSettings.soundVolume, userSettings.chatHistoryEnabled]);
 
   useLayoutEffect(() => {
     const customUrl = loadLocalWallpaperSync();
@@ -515,7 +525,11 @@ export default function App() {
             glassBlur: settings.glassBlur,
             panelAlpha: settings.panelAlpha,
             bgBrightness: settings.bgBrightness,
-            bgGlowEnabled: settings.bgGlowEnabled
+            bgGlowEnabled: settings.bgGlowEnabled,
+            chatHistoryEnabled:
+              settings.chatHistoryEnabled !== undefined
+                ? settings.chatHistoryEnabled
+                : localStorage.getItem('axion_chat_history_enabled') !== 'false'
           };
 
           lastSyncedSettingsJsonRef.current = JSON.stringify(hydratedSettings);
@@ -1019,6 +1033,13 @@ export default function App() {
           setMorningPlan={setMorningPlan}
           loggedSessions={loggedSessions}
           setLoggedSessions={setLoggedSessions}
+          chatHistoryEnabled={userSettings.chatHistoryEnabled !== false}
+          onToggleChatHistory={(enabled: boolean) => {
+            try {
+              localStorage.setItem('axion_chat_history_enabled', String(enabled));
+            } catch {}
+            setUserSettings(prev => ({ ...prev, chatHistoryEnabled: enabled }));
+          }}
         />
       </div>
 
