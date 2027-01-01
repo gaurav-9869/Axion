@@ -357,6 +357,7 @@ export interface EditStudySessionInput {
   retentionScore?: number;
   notes?: string;
   frictionAnalysis?: string;
+  majorConceptualError?: boolean;
 }
 
 /**
@@ -408,6 +409,8 @@ export async function editStudySession(
     mcqCount: updates.mcqCount !== undefined && updates.mcqCount > 0 ? Number(updates.mcqCount) : undefined,
     errors: updates.errors !== undefined && updates.errors >= 0 ? Number(updates.errors) : 0,
     retentionScore: isExercise ? undefined : Math.min(10, Math.max(1, Number(updates.retentionScore) || 8)),
+    majorConceptualError:
+      updates.sessionType === 'Revise' && updates.majorConceptualError ? true : undefined,
     notes: updates.notes ?? '',
     frictionAnalysis: updates.frictionAnalysis?.trim() || undefined
   };

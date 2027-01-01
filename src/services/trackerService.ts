@@ -70,6 +70,7 @@ export interface InPlaceSessionInput {
   notes?: string;
   frictionAnalysis?: string;
   scratchpadImage?: string;
+  majorConceptualError?: boolean;
 }
 
 export const DEFAULT_TRACKER_SHORTCUTS: TrackerShortcut[] = [
@@ -305,6 +306,8 @@ export async function completeInPlaceSession(
     notes: input.notes || '',
     frictionAnalysis: input.frictionAnalysis || '',
     scratchpadImage: input.scratchpadImage,
+    majorConceptualError:
+      input.sessionType === 'Revise' && input.majorConceptualError ? true : undefined,
     synced: false
   };
 
@@ -359,6 +362,8 @@ export async function completeInPlaceSession(
           intervalDays: adaptiveIntervalDays,
           lastRetentionScore: input.retentionScore,
           dueDate: adaptiveDueDate,
+          majorConceptualError:
+            input.sessionType === 'Revise' && input.majorConceptualError ? true : undefined,
           updatedAt: Date.now()
         }),
         { merge: true }

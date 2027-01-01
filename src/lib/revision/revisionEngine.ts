@@ -51,14 +51,14 @@ export const SPACED_REPETITION_CONFIG: SpacedRepetitionConfig = {
   failedRetrievalIntervalDays: 1,
   weakRetrievalIntervalDays: 1,
   retentionThresholds: {
-    failedMax: 3.5,
+    failedMax: 3.9,
     weakMax: 5.9,
-    moderateMax: 7.4,
-    strongMin: 7.5,
+    moderateMax: 7.9,
+    strongMin: 8.0,
     masteredMin: 9.0,
   },
   progressionMultipliers: {
-    strong: 1.35,
+    strong: 1.0,
     moderate: 1.0,
     weak: 0.5,
     failed: 0.0,
@@ -102,6 +102,7 @@ export interface TopicEvidenceSummary {
   isCompressed?: boolean;
   daysUntilExam?: number;
   failedRetrievalCount: number;
+  hasPendingErrorCorrection?: boolean;
   lastCalculatedIntervalDays?: number;
   slippedToTomorrow?: boolean;
   history: LogItem[];
@@ -117,6 +118,7 @@ export interface RevisionRecommendation {
   stageIndex: number;
   totalStages: number;
   isCompressed?: boolean;
+  hasPendingErrorCorrection?: boolean;
   retentionBand: RetentionBand;
   confidenceScore: number;
   urgency: 'overdue' | 'due_today' | 'upcoming' | 'stable';
@@ -159,11 +161,11 @@ export function calculateRetentionBand(
 ): RetentionBand {
   const latest = latestRetention !== undefined && latestRetention > 0 ? latestRetention : avgRetention;
 
-  if (latest > 0 && latest <= policy.fragileRetentionThreshold) return 'Very Weak';
+  if (latest > 0 && latest < policy.fragileRetentionThreshold) return 'Very Weak';
   if (latest >= policy.masteryRetentionThreshold && retrievalStreak >= 3) return 'Mastered';
   if (latest >= policy.advanceRetentionThreshold || (avgRetention >= policy.advanceRetentionThreshold && retrievalStreak >= 1)) return 'Strong';
   if (latest >= policy.holdRetentionThreshold || avgRetention >= Math.max(4.5, policy.holdRetentionThreshold - 0.5)) return 'Moderate';
-  if (latest > policy.fragileRetentionThreshold || avgRetention > policy.fragileRetentionThreshold) return 'Weak';
+  if (latest >= policy.fragileRetentionThreshold || avgRetention >= policy.fragileRetentionThreshold) return 'Weak';
   return 'Very Weak';
 }
 
@@ -341,6 +343,7 @@ export function buildTopicHistories(
     summary.totalStages = policy.stages.length;
     summary.isCompressed = adaptiveResult.isCompressed;
     summary.daysUntilExam = adaptiveResult.daysUntilExam;
+    summary.hasPendingErrorCorrection = adaptiveResult.hasPendingErrorCorrection;
     summary.lastCalculatedIntervalDays = adaptiveResult.intervalDays;
     summary.slippedToTomorrow = adaptiveResult.slippedToTomorrow;
 
@@ -361,10 +364,10 @@ export function buildTopicHistories(
  * Exam-Date-Aware Dynamic Spaced Repetition Engine:
  * Replays a topic's chronological Study/Revise session history against ALL fields of the
  * user's active Settings policy:
- * - `stages`, `highRetentionMultiplier`, `masteryStageSkip`, `weakRetentionDropStages`,
- *   `lowRetentionResetStage`, `masteryRetentionThreshold`, `advanceRetentionThreshold`,
- *   `holdRetentionThreshold`, `fragileRetentionThreshold`, `targetExamDate`,
- *   `preExamCompressionDays`, `preExamMaxInterval`.
+ * - `stages`, `masteryStageSkip`, `weakRetentionDropStages`, `lowRetentionResetStage`,
+ *   `masteryRetentionThreshold`, `advanceRetentionThreshold`, `holdRetentionThreshold`,
+ *   `fragileRetentionThreshold`, `targetExamDate`, `preExamCompressionDays`, `preExamMaxInterval`,
+ *   plus `majorConceptualError` corrective review & verification.
  */
 export function calculateAdaptiveInterval(
   summary: TopicEvidenceSummary,
@@ -379,6 +382,7 @@ export function calculateAdaptiveInterval(
   daysUntilExam: number;
   confidenceScore: number;
   retrievalStreak: number;
+  hasPendingErrorCorrection: boolean;
   slippedToTomorrow?: boolean;
   factors: string[];
   primaryReason: string;
@@ -398,6 +402,7 @@ export function calculateAdaptiveInterval(
       daysUntilExam: initial.daysUntilExam,
       confidenceScore: 40,
       retrievalStreak: 0,
+      hasPendingErrorCorrection: false,
       factors: [`Stage 1/${totalStages}`],
       primaryReason: `Stage 1 • +${initial.nextIntervalDays || policy.stages[0] || 1}d`
     };
@@ -409,6 +414,7 @@ export function calculateAdaptiveInterval(
   let lastValidScore = policy.advanceRetentionThreshold;
   let completedReviews = 0;
   let slippedToTomorrow = false;
+  let pendingErrorVerification = false;
   let lastDueDate = getLocalDateString(1);
   let lastCompressed = false;
   let lastDaysUntilExam = 500;
@@ -437,71 +443,82 @@ export function calculateAdaptiveInterval(
         slippedToTomorrow = true;
         currentInterval = 1;
       }
-      lastDueDate = addDaysToDateStr(logDateStr, 1);
+      const slippedDate = addDaysToDateStr(logDateStr, 1);
+      lastDueDate =
+        /^\d{4}-\d{2}-\d{2}$/.test(policy.targetExamDate) && slippedDate > policy.targetExamDate
+          ? policy.targetExamDate
+          : slippedDate;
       continue;
     }
 
     slippedToTomorrow = false;
     const score = log.retentionScore ?? policy.advanceRetentionThreshold;
+    const hasMajorError = Boolean(log.majorConceptualError);
     lastValidScore = score;
     if (log.sessionType === 'Revise' || i > 0) {
       completedReviews += 1;
     }
 
     if (i === 0) {
-      if (log.sessionType === 'Revise') {
-        // First logged entry is already an explicit revision: execute full policy transition
-        const res = computeDynamicNextReview(0, score, policy, logDateStr);
+      if (log.sessionType === 'Revise' || score >= policy.masteryRetentionThreshold) {
+        const res = computeDynamicNextReview(0, score, policy, logDateStr, {
+          majorConceptualError: hasMajorError,
+          pendingErrorVerification
+        });
         stageIndex = res.nextStageIndex;
         currentInterval = res.nextIntervalDays;
         lastCompressed = res.isCompressed;
         lastDaysUntilExam = res.daysUntilExam;
         lastDueDate = res.dueDate;
-        streak = score >= policy.advanceRetentionThreshold ? 1 : 0;
-      } else if (score >= policy.masteryRetentionThreshold) {
-        // Initial Study with mastery recall: execute policy transition starting at stage 0
-        const res = computeDynamicNextReview(0, score, policy, logDateStr);
-        stageIndex = res.nextStageIndex;
-        currentInterval = res.nextIntervalDays;
-        lastCompressed = res.isCompressed;
-        lastDaysUntilExam = res.daysUntilExam;
-        lastDueDate = res.dueDate;
-        streak = 1;
+        pendingErrorVerification = res.pendingErrorVerification;
+        streak = !hasMajorError && score >= policy.advanceRetentionThreshold ? 1 : 0;
       } else {
-        // Initial Study: start at Stage 1 (or reset stage if recall < holdRetentionThreshold)
         const baseScore =
           score < policy.holdRetentionThreshold ? score : policy.holdRetentionThreshold;
-        const res = computeDynamicNextReview(0, baseScore, policy, logDateStr);
+        const res = computeDynamicNextReview(0, baseScore, policy, logDateStr, {
+          majorConceptualError: hasMajorError,
+          pendingErrorVerification
+        });
         stageIndex = res.nextStageIndex;
         currentInterval = res.nextIntervalDays;
         lastCompressed = res.isCompressed;
         lastDaysUntilExam = res.daysUntilExam;
         lastDueDate = res.dueDate;
-        streak = score >= policy.advanceRetentionThreshold ? 1 : 0;
+        pendingErrorVerification = res.pendingErrorVerification;
+        streak = !hasMajorError && score >= policy.advanceRetentionThreshold ? 1 : 0;
       }
     } else {
-      const res = computeDynamicNextReview(stageIndex, score, policy, logDateStr);
+      const res = computeDynamicNextReview(stageIndex, score, policy, logDateStr, {
+        majorConceptualError: hasMajorError,
+        pendingErrorVerification
+      });
       stageIndex = res.nextStageIndex;
       currentInterval = res.nextIntervalDays;
       lastDueDate = res.dueDate;
       lastCompressed = res.isCompressed;
       lastDaysUntilExam = res.daysUntilExam;
+      pendingErrorVerification = res.pendingErrorVerification;
 
-      if (score >= policy.advanceRetentionThreshold) {
+      if (hasMajorError) {
+        streak = 0;
+      } else if (score >= policy.advanceRetentionThreshold) {
         streak += 1;
       } else if (score < policy.holdRetentionThreshold) {
-        streak = score <= policy.fragileRetentionThreshold ? 0 : Math.max(0, streak - 1);
+        streak = score < policy.fragileRetentionThreshold ? 0 : Math.max(0, streak - 1);
       }
     }
   }
 
-  const finalInterval = Math.max(1, Math.round(currentInterval));
+  const finalInterval = lastDaysUntilExam <= 0 ? Math.max(0, Math.round(currentInterval)) : Math.max(1, Math.round(currentInterval));
   const latestLog = history[history.length - 1];
 
   let primaryReason = `Stage ${stageIndex + 1}/${totalStages} • +${finalInterval}d`;
   if (latestLog.isMissed) {
     primaryReason = `Rescheduled • +1d`;
     factors.push('Missed session slipped to tomorrow.');
+  } else if (pendingErrorVerification) {
+    primaryReason = `Corrective Review • +${finalInterval}d`;
+    factors.push('Major conceptual error flagged — corrective verification required before mastery advance.');
   } else if (lastCompressed) {
     factors.push(`Pre-exam window (${lastDaysUntilExam}d left)`);
   }
@@ -509,6 +526,7 @@ export function calculateAdaptiveInterval(
   let confidence = Math.min(85, 40 + history.length * 12);
   if (summary.totalQuestionsSolved >= 5) confidence = Math.min(100, confidence + 10);
   if (latestLog.retentionScore !== undefined) confidence = Math.min(100, confidence + 5);
+  if (pendingErrorVerification) confidence = Math.min(confidence, 65);
 
   return {
     intervalDays: finalInterval,
@@ -519,6 +537,7 @@ export function calculateAdaptiveInterval(
     daysUntilExam: lastDaysUntilExam,
     confidenceScore: confidence,
     retrievalStreak: streak,
+    hasPendingErrorCorrection: pendingErrorVerification,
     slippedToTomorrow,
     factors,
     primaryReason
@@ -542,6 +561,7 @@ export function generateAdaptiveRecommendations(
       totalStages,
       dueDate,
       isCompressed,
+      hasPendingErrorCorrection,
       confidenceScore,
       retrievalStreak,
       factors,
@@ -575,6 +595,7 @@ export function generateAdaptiveRecommendations(
       stageIndex,
       totalStages,
       isCompressed,
+      hasPendingErrorCorrection,
       retentionBand: summary.retentionBand,
       confidenceScore,
       urgency,

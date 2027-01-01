@@ -141,6 +141,7 @@ export default function Tracker({
   const [logNotes, setLogNotes] = useState('');
   const [logFrictionNotes, setLogFrictionNotes] = useState('');
   const [logScratchpad, setLogScratchpad] = useState<string | undefined>(undefined);
+  const [logMajorConceptualError, setLogMajorConceptualError] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -192,6 +193,7 @@ export default function Tracker({
       distractionMins: 0,
       recoveryMins: 0,
       retentionScore: logRetention,
+      majorConceptualError: logMode === 'Revise' && logMajorConceptualError ? true : undefined,
       notes: ''
     };
 
@@ -205,7 +207,7 @@ export default function Tracker({
     );
     if (!summary) return null;
     return calculateAdaptiveInterval(summary, SPACED_REPETITION_CONFIG, policy);
-  }, [modalOpen, modalMode, logMode, logSubject, logChapter, logTopic, logActiveMins, logRetention, linkedPlanId, todayDateStr, loggedSessions, policyVersion]);
+  }, [modalOpen, modalMode, logMode, logSubject, logChapter, logTopic, logActiveMins, logRetention, logMajorConceptualError, linkedPlanId, todayDateStr, loggedSessions, policyVersion]);
 
   // Filtered Queue split into Active and Completed sections (do NOT reorder mid-animation)
   const visiblePlans = useMemo(
@@ -320,6 +322,7 @@ export default function Tracker({
     setLogNotes('');
     setLogFrictionNotes('');
     setLogScratchpad(undefined);
+    setLogMajorConceptualError(false);
     setModalOpen(true);
   };
 
@@ -398,7 +401,8 @@ export default function Tracker({
           retentionScore: logMode === 'Revise' ? logRetention : 8,
           notes: logNotes.trim(),
           frictionAnalysis: logFrictionNotes.trim(),
-          scratchpadImage: logScratchpad
+          scratchpadImage: logScratchpad,
+          majorConceptualError: logMode === 'Revise' ? logMajorConceptualError : undefined
         },
         morningPlan,
         loggedSessions
@@ -426,6 +430,7 @@ export default function Tracker({
         updatedPlan.length > 0 && updatedPlan.every(item => item.status === 'completed');
       const isMasteredChapter =
         logMode === 'Revise' &&
+        !logMajorConceptualError &&
         logRetention >= 9 &&
         liveRevisionPreview !== null &&
         liveRevisionPreview.stageIndex >= liveRevisionPreview.totalStages - 1;
@@ -1413,10 +1418,62 @@ export default function Tracker({
                         initialValue={logRetention}
                         onCommit={setLogRetention}
                       />
+
+                      <div className="axion-surface-l2 p-3 rounded-xl border ax-border-glass flex flex-col gap-2">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex flex-col gap-0.5 min-w-0">
+                            <span className="text-xs font-semibold ax-text">
+                              Did you discover a major conceptual error?
+                            </span>
+                            <span className="text-[10px] ax-text-muted leading-snug">
+                              Only flag fundamental misunderstandings; ignore minor forgotten details.
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                sound.playClick();
+                                setLogMajorConceptualError(false);
+                              }}
+                              className={`ax-pressable min-h-[34px] px-3 py-1 rounded-lg text-xs font-mono font-semibold border cursor-pointer ${
+                                !logMajorConceptualError
+                                  ? 'ax-accent-btn font-bold'
+                                  : 'ax-well-chip hover:opacity-90'
+                              }`}
+                            >
+                              No
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                sound.playClick();
+                                setLogMajorConceptualError(true);
+                              }}
+                              className={`ax-pressable min-h-[34px] px-3 py-1 rounded-lg text-xs font-mono font-semibold border cursor-pointer ${
+                                logMajorConceptualError
+                                  ? 'bg-rose-500/20 border-rose-500/60 ax-status-rose font-bold'
+                                  : 'ax-well-chip hover:opacity-90'
+                              }`}
+                            >
+                              Yes
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
                       {liveRevisionPreview && (
-                        <div className="ax-accent-pill border px-3 py-1.5 rounded-xl flex items-center justify-between text-[11px] font-mono tabular-nums">
+                        <div
+                          className={`border px-3 py-1.5 rounded-xl flex items-center justify-between text-[11px] font-mono tabular-nums ${
+                            liveRevisionPreview.hasPendingErrorCorrection
+                              ? 'bg-amber-500/15 border-amber-500/40 ax-status-amber'
+                              : 'ax-accent-pill'
+                          }`}
+                        >
                           <span>
-                            Stage {liveRevisionPreview.stageIndex + 1}/{liveRevisionPreview.totalStages} • +{liveRevisionPreview.intervalDays}d
+                            {liveRevisionPreview.hasPendingErrorCorrection
+                              ? `Corrective Review • Stage ${liveRevisionPreview.stageIndex + 1}/${liveRevisionPreview.totalStages} • +${liveRevisionPreview.intervalDays}d`
+                              : `Stage ${liveRevisionPreview.stageIndex + 1}/${liveRevisionPreview.totalStages} • +${liveRevisionPreview.intervalDays}d`}
                           </span>
                           <span>{liveRevisionPreview.dueDate}</span>
                         </div>

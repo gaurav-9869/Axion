@@ -60,6 +60,7 @@ export interface LogItem {
   synced?: boolean;
   revisionStage?: number; // Current 0-indexed spaced repetition stage
   nextReviewDate?: string; // Calculated SR date
+  majorConceptualError?: boolean; // Flagged during Revise when a major conceptual error is discovered
   timestamp?: number;
 }
 

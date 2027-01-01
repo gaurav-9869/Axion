@@ -74,6 +74,7 @@ export default function Archive({
   const [editMcqCount, setEditMcqCount] = useState<string>('');
   const [editErrors, setEditErrors] = useState<string>('');
   const [editRetention, setEditRetention] = useState<number>(8);
+  const [editMajorConceptualError, setEditMajorConceptualError] = useState<boolean>(false);
   const [editNotes, setEditNotes] = useState<string>('');
   const [editFriction, setEditFriction] = useState<string>('');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
@@ -294,6 +295,7 @@ export default function Archive({
     setEditMcqCount(log.mcqCount !== undefined ? String(log.mcqCount) : '');
     setEditErrors(log.errors !== undefined && log.errors > 0 ? String(log.errors) : '');
     setEditRetention(log.retentionScore || 8);
+    setEditMajorConceptualError(Boolean(log.majorConceptualError));
     setEditNotes(log.notes || '');
     setEditFriction(log.frictionAnalysis || '');
   };
@@ -319,6 +321,7 @@ export default function Archive({
           mcqCount: editMcqCount ? Number(editMcqCount) : undefined,
           errors: editErrors ? Number(editErrors) : 0,
           retentionScore: editMode === 'Exercise' ? undefined : editRetention,
+          majorConceptualError: editMode === 'Revise' ? editMajorConceptualError : false,
           notes: editNotes,
           frictionAnalysis: editFriction
         },
@@ -776,6 +779,12 @@ export default function Archive({
                       {log.retentionScore ? (
                         <span className="px-2 py-0.5 rounded ax-accent-pill font-semibold border">
                           Retention: {log.retentionScore}.0 / 10
+                        </span>
+                      ) : null}
+
+                      {log.majorConceptualError ? (
+                        <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 ax-status-rose font-semibold">
+                          Major Concept Error
                         </span>
                       ) : null}
                     </div>
@@ -1489,6 +1498,49 @@ export default function Archive({
                       onChange={e => setEditRetention(Number(e.target.value))}
                       className="w-full accent-[var(--accent-primary)] cursor-pointer"
                     />
+                  </div>
+                )}
+
+                {editMode === 'Revise' && (
+                  <div className="axion-surface-l2 p-3.5 rounded-[16px] flex items-center justify-between gap-3">
+                    <div className="flex flex-col gap-0.5 min-w-0">
+                      <span className="text-xs font-semibold ax-text">
+                        Did you discover a major conceptual error?
+                      </span>
+                      <span className="text-[10px] ax-text-muted leading-snug">
+                        Ignore minor forgotten facts; flag only major conceptual misunderstandings.
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sound.playClick();
+                          setEditMajorConceptualError(false);
+                        }}
+                        className={`ax-pressable min-h-[34px] px-3 py-1 rounded-lg text-xs font-mono font-semibold border cursor-pointer ${
+                          !editMajorConceptualError
+                            ? 'ax-accent-btn font-bold'
+                            : 'ax-well-chip hover:opacity-90'
+                        }`}
+                      >
+                        No
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sound.playClick();
+                          setEditMajorConceptualError(true);
+                        }}
+                        className={`ax-pressable min-h-[34px] px-3 py-1 rounded-lg text-xs font-mono font-semibold border cursor-pointer ${
+                          editMajorConceptualError
+                            ? 'bg-rose-500/20 border-rose-500/60 ax-status-rose font-bold'
+                            : 'ax-well-chip hover:opacity-90'
+                        }`}
+                      >
+                        Yes
+                      </button>
+                    </div>
                   </div>
                 )}
 

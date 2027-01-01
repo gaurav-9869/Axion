@@ -727,7 +727,7 @@ export function buildFilteredSessionContext(
 
   const sections: string[] = [
     `Data Scope: ${scopeParts.join(' | ')} (${matchedLogs.length} matching sessions out of ${allDeduped.length} total logged)`,
-    `Active Policy: Exam=${policy.targetExamDate} (${daysUntilExam}d left) | ${policy.stages.length} Stages=[${policy.stages.join(',')}] | Mastery>=${policy.masteryRetentionThreshold} (+${policy.masteryStageSkip} stages, ${policy.highRetentionMultiplier}x) | Advance>=${policy.advanceRetentionThreshold} | Hold>=${policy.holdRetentionThreshold} | Fragile<=${policy.fragileRetentionThreshold} (reset S${policy.lowRetentionResetStage + 1}, weak drop -${policy.weakRetentionDropStages}) | FinalStretch=${policy.preExamCompressionDays}d (max ${policy.preExamMaxInterval}d)`
+    `Active Policy: Exam=${policy.targetExamDate} (${daysUntilExam}d left) | ${policy.stages.length} Stages=[${policy.stages.join(',')}] | Mastery>=${policy.masteryRetentionThreshold} (+${policy.masteryStageSkip} stages) | Advance>=${policy.advanceRetentionThreshold} | Hold>=${policy.holdRetentionThreshold} | Drop>=${policy.fragileRetentionThreshold} (-${policy.weakRetentionDropStages}) | Reset<${policy.fragileRetentionThreshold} (S${policy.lowRetentionResetStage + 1}) | FinalStretch=${policy.preExamCompressionDays}d (max ${policy.preExamMaxInterval}d)`
   ];
 
   if (!filter.dateRange || filter.dateRange.endDate >= todayStr) {

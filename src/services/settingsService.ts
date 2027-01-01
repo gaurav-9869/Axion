@@ -102,9 +102,9 @@ export function saveRevisionPolicy(input: Partial<SpacedRepetitionPolicy>): Inte
   const uid = auth.currentUser?.uid;
   if (uid) {
     const coreFields = {
+      policyVersion: normalized.policyVersion,
       targetExamDate: normalized.targetExamDate,
       stages: normalized.stages,
-      highRetentionMultiplier: normalized.highRetentionMultiplier,
       masteryRetentionThreshold: normalized.masteryRetentionThreshold,
       advanceRetentionThreshold: normalized.advanceRetentionThreshold,
       holdRetentionThreshold: normalized.holdRetentionThreshold,
@@ -224,10 +224,10 @@ export async function suggestPolicyWithGemini(
       avgRetention = scores.reduce((acc, s) => acc + s, 0) / scores.length;
       fragilePercent = Math.round((scores.filter(s => s < 6).length / scores.length) * 100);
       moderatePercent = Math.round(
-        (scores.filter(s => s >= 6 && s < 7.5).length / scores.length) * 100
+        (scores.filter(s => s >= 6 && s < 8).length / scores.length) * 100
       );
       strongPercent = Math.round(
-        (scores.filter(s => s >= 7.5 && s < 9).length / scores.length) * 100
+        (scores.filter(s => s >= 8 && s < 9).length / scores.length) * 100
       );
       masteryPercent = Math.round((scores.filter(s => s >= 9).length / scores.length) * 100);
 
@@ -294,39 +294,39 @@ Every single JSON field you return is directly executed by Axion's scheduling en
 - Logged Study & Revise Sessions: ${sessionCount} (${missedCount} missed)
 - Distinct Chapters/Topics Tracked: ${distinctTopics}
 - Historical Average Retention: ${sessionCount > 0 ? `${avgRetention.toFixed(2)} / 10` : 'No Study/Revise history yet (use 7.5/10 baseline)'}
-- Retention Distribution: Fragile (<6): ${fragilePercent}% | Moderate (6-7.4): ${moderatePercent}% | Strong (7.5-8.9): ${strongPercent}% | Mastery (>=9): ${masteryPercent}%
+- Retention Distribution: Fragile (<6): ${fragilePercent}% | Moderate (6-7): ${moderatePercent}% | Strong (8): ${strongPercent}% | Mastery (9-10): ${masteryPercent}%
 - Average Focus Score: ${avgFocus}%
 - Average Question Accuracy: ${avgAccuracy !== null ? `${avgAccuracy}%` : 'N/A'}
 - Per-Subject Breakdown: ${perSubjectSummary.length > 0 ? perSubjectSummary.join(' | ') : 'None yet'}
-- Current Active Policy: stages=[${currentPolicy.stages.join(', ')}] (${currentPolicy.stages.length} stages), highMult=${currentPolicy.highRetentionMultiplier}x, thresholds=(fragile<=${currentPolicy.fragileRetentionThreshold}, hold>=${currentPolicy.holdRetentionThreshold}, advance>=${currentPolicy.advanceRetentionThreshold}, mastery>=${currentPolicy.masteryRetentionThreshold}), skip=+${currentPolicy.masteryStageSkip}, drop=-${currentPolicy.weakRetentionDropStages}, reset=Stage ${currentPolicy.lowRetentionResetStage + 1}, finalStretch=${currentPolicy.preExamCompressionDays}d (max ${currentPolicy.preExamMaxInterval}d)
+- Current Active Policy: stages=[${currentPolicy.stages.join(', ')}] (${currentPolicy.stages.length} stages), thresholds=(reset<${currentPolicy.fragileRetentionThreshold}, drop>=${currentPolicy.fragileRetentionThreshold}, hold>=${currentPolicy.holdRetentionThreshold}, advance>=${currentPolicy.advanceRetentionThreshold}, mastery>=${currentPolicy.masteryRetentionThreshold}), skip=+${currentPolicy.masteryStageSkip}, drop=-${currentPolicy.weakRetentionDropStages}, reset=Stage ${currentPolicy.lowRetentionResetStage + 1}, finalStretch=${currentPolicy.preExamCompressionDays}d (max ${currentPolicy.preExamMaxInterval}d)
 
 === 3. HOW AXION'S REVISION ENGINE EXECUTES YOUR OUTPUT ===
 When a student completes a Study or Revise session with retention score R (1..10) at current stage index S:
 1. If R >= masteryRetentionThreshold:
    - nextStage = min(S + masteryStageSkip, stages.length - 1)
-   - nextInterval = round(stages[nextStage] * highRetentionMultiplier)
+   - nextInterval = stages[nextStage]
 2. Else if R >= advanceRetentionThreshold:
    - nextStage = min(S + 1, stages.length - 1)
    - nextInterval = stages[nextStage]
 3. Else if R >= holdRetentionThreshold:
    - nextStage = S
    - nextInterval = stages[S]
-4. Else if R <= fragileRetentionThreshold:
+4. Else if R < fragileRetentionThreshold:
    - nextStage = lowRetentionResetStage
    - nextInterval = stages[lowRetentionResetStage]
-5. Else (weak recall: fragileRetentionThreshold < R < holdRetentionThreshold):
+5. Else (weak recall: fragileRetentionThreshold <= R < holdRetentionThreshold):
    - nextStage = max(lowRetentionResetStage, S - weakRetentionDropStages)
    - nextInterval = stages[nextStage]
 6. Exam Compression:
-   - When daysUntilExam <= preExamCompressionDays, nextInterval is capped at min(preExamMaxInterval, daysUntilExam - 1).
-   - Outside compression window, nextInterval is still capped so every chapter gets at least one review before ${targetExamDate}.
+   - Outside final stretch, normal intervals apply unless crossing into final stretch with gap > preExamMaxInterval.
+   - Inside final stretch (daysUntilExam <= preExamCompressionDays), intervals are capped at preExamMaxInterval and never beyond ${targetExamDate}.
 
 === 4. DESIGN REQUIREMENTS ===
-- "stages": Choose the mathematically optimal number of strictly increasing positive integer intervals (days) for ${daysUntilExam} days remaining—whether 5 stages for a tight sprint, 10–14 stages for a medium campaign, or 16–22+ stages for a multi-year exam. There is NO fixed 6-stage or 12-stage cap; every single stage you output will be displayed and executed. Every stage MUST be strictly <= ${maxAllowedStage} days.
+- "stages": Choose the mathematically optimal number of strictly increasing positive integer intervals (days) for ${daysUntilExam} days remaining—any number of stages is allowed and every single stage you output will be displayed and executed. Every stage MUST be strictly <= ${maxAllowedStage} days.
 - Thresholds MUST be strictly ordered: fragileRetentionThreshold < holdRetentionThreshold < advanceRetentionThreshold < masteryRetentionThreshold (all on a 1–10 scale).
-- Tune "highRetentionMultiplier" (1.05–2.0), "masteryStageSkip" (1–3), "weakRetentionDropStages" (1–3), and "lowRetentionResetStage" (0-indexed) directly to the student's fragile/mastery ratios and horizon length.
+- Tune "masteryStageSkip" (1–3), "weakRetentionDropStages" (1–3), and "lowRetentionResetStage" (0-indexed) directly to the student's fragile/mastery ratios and horizon length.
 - Tune "preExamCompressionDays" (strictly < ${daysUntilExam}) and "preExamMaxInterval" (<= preExamCompressionDays) proportionally to ${daysUntilExam}.
-- "rationale": Clearly explain in 2–4 concise sentences why you chose this exact stage count, interval progression, thresholds, multiplier, and pre-exam compression for ${targetExamDate} (${daysUntilExam} days left) and this student's metrics.
+- "rationale": Clearly explain in 2–4 concise sentences why you chose this exact stage count, interval progression, thresholds, and pre-exam compression for ${targetExamDate} (${daysUntilExam} days left) and this student's metrics.
 
 Return ONLY valid JSON matching the schema.`;
 
@@ -350,7 +350,7 @@ Return ONLY valid JSON matching the schema.`;
     }
   }
 
-  if (!parsed || !Array.isArray(parsed.stages) || parsed.stages.length < 3) {
+  if (!parsed || !Array.isArray(parsed.stages) || parsed.stages.length < 1) {
     throw new Error('Gemini returned an invalid schedule format. Please try again.');
   }
 
@@ -358,7 +358,6 @@ Return ONLY valid JSON matching the schema.`;
     {
       targetExamDate,
       stages: parsed.stages,
-      highRetentionMultiplier: parsed.highRetentionMultiplier,
       masteryRetentionThreshold: parsed.masteryRetentionThreshold,
       advanceRetentionThreshold: parsed.advanceRetentionThreshold,
       holdRetentionThreshold: parsed.holdRetentionThreshold,
@@ -377,7 +376,6 @@ Return ONLY valid JSON matching the schema.`;
   return saveRevisionPolicy({
     targetExamDate: calibrated.targetExamDate,
     stages: calibrated.stages,
-    highRetentionMultiplier: calibrated.highRetentionMultiplier,
     masteryRetentionThreshold: calibrated.masteryRetentionThreshold,
     advanceRetentionThreshold: calibrated.advanceRetentionThreshold,
     holdRetentionThreshold: calibrated.holdRetentionThreshold,

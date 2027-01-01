@@ -22,7 +22,11 @@ import {
   applyWallpaperToEnvironment,
   syncSubjectsToFirestore
 } from '../services/settingsService';
-import { MAX_POLICY_STAGES, MAX_STAGE_INTERVAL_DAYS } from '../lib/revision/policy';
+import {
+  MIN_POLICY_STAGES,
+  MAX_POLICY_STAGES,
+  validateStagesDraft
+} from '../lib/revision/policy';
 import {
   WallpaperPalette,
   loadStoredWallpaperPalette,
@@ -206,12 +210,28 @@ export default function Settings({
 
   // Exam-Date Dynamic Spaced Repetition Policy State
   const [policy, setPolicy] = useState<IntervalSettings>(() => loadRevisionPolicy());
+  const [stageDrafts, setStageDrafts] = useState<string[]>(() =>
+    loadRevisionPolicy().stages.map(String)
+  );
+  const [stageErrors, setStageErrors] = useState<Record<number, string>>({});
+  const [stageSaveError, setStageSaveError] = useState<string | null>(null);
+  const [stageSaveSuccess, setStageSaveSuccess] = useState(false);
   const [isSuggesting, setIsSuggesting] = useState(false);
   const [suggestError, setSuggestError] = useState<string | null>(null);
 
   // Audio Buffer Verification Badge State
   const [isTestingAudio, setIsTestingAudio] = useState(false);
   const [audioReport, setAudioReport] = useState<AudioVerificationReport | null>(null);
+
+  const stagesDirty = useMemo(
+    () =>
+      stageDrafts.length !== policy.stages.length ||
+      stageDrafts.some((draft, idx) => draft.trim() !== String(policy.stages[idx])),
+    [stageDrafts, policy.stages]
+  );
+
+  const stagesDirtyRef = useRef(stagesDirty);
+  stagesDirtyRef.current = stagesDirty;
 
   const daysUntilExam = useMemo(
     () => getDaysUntilExam(policy.targetExamDate, todayStr),
@@ -225,6 +245,11 @@ export default function Settings({
       const loadedPolicy = await fetchRevisionPolicyFromFirestore();
       if (active && loadedPolicy) {
         setPolicy(loadedPolicy);
+        if (!stagesDirtyRef.current) {
+          setStageDrafts(loadedPolicy.stages.map(String));
+          setStageErrors({});
+          setStageSaveError(null);
+        }
       }
       if (uid) {
         const key = await loadGeminiKeyFromFirestore(uid);
@@ -399,6 +424,13 @@ export default function Settings({
     setUserSettings(prev => ({ ...prev, bgGlowEnabled: next }));
   };
 
+  const syncStageDraftsFromPolicy = (nextPolicy: IntervalSettings) => {
+    setStageDrafts(nextPolicy.stages.map(String));
+    setStageErrors({});
+    setStageSaveError(null);
+    setStageSaveSuccess(false);
+  };
+
   // Exam-date & dynamic stage handlers
   const handleExamDateChange = (nextDate: string) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) return;
@@ -406,30 +438,61 @@ export default function Settings({
     setPolicy(saveRevisionPolicy({ targetExamDate: nextDate }));
   };
 
-  const handleStageDayChange = (index: number, rawVal: string) => {
-    const val = Math.max(1, Math.min(MAX_STAGE_INTERVAL_DAYS, Math.round(Number(rawVal) || 1)));
-    const nextStages = policy.stages.map((d, idx) => (idx === index ? val : d));
-    setPolicy(saveRevisionPolicy({ stages: nextStages }));
+  const handleStageDraftChange = (index: number, rawVal: string) => {
+    setStageDrafts(prev => prev.map((d, idx) => (idx === index ? rawVal : d)));
+    setStageErrors(prev => {
+      if (!(index in prev)) return prev;
+      const next = { ...prev };
+      delete next[index];
+      return next;
+    });
+    setStageSaveError(null);
+    setStageSaveSuccess(false);
   };
 
   const handleAddStage = () => {
-    if (policy.stages.length >= MAX_POLICY_STAGES) return;
+    if (stageDrafts.length >= MAX_POLICY_STAGES) return;
     sound.playClick();
-    const last = policy.stages[policy.stages.length - 1] || 60;
-    const nextVal = Math.min(MAX_STAGE_INTERVAL_DAYS, Math.max(last + 7, Math.round(last * 1.25)));
-    setPolicy(saveRevisionPolicy({ stages: [...policy.stages, nextVal] }));
+    setStageDrafts(prev => [...prev, '']);
+    setStageSaveError(null);
+    setStageSaveSuccess(false);
   };
 
   const handleRemoveStage = (index: number) => {
-    if (policy.stages.length <= 3) return;
+    if (stageDrafts.length <= MIN_POLICY_STAGES) return;
     sound.playClick();
-    const nextStages = policy.stages.filter((_, idx) => idx !== index);
-    setPolicy(saveRevisionPolicy({ stages: nextStages }));
+    setStageDrafts(prev => prev.filter((_, idx) => idx !== index));
+    setStageErrors({});
+    setStageSaveError(null);
+    setStageSaveSuccess(false);
+  };
+
+  const handleSaveStages = () => {
+    const validation = validateStagesDraft(stageDrafts);
+    if (!validation.valid) {
+      sound.playError();
+      setStageErrors(validation.stageErrors);
+      setStageSaveError(validation.summaryError);
+      setStageSaveSuccess(false);
+      return;
+    }
+    const saved = saveRevisionPolicy({ stages: validation.stages });
+    setPolicy(saved);
+    setStageDrafts(saved.stages.map(String));
+    setStageErrors({});
+    setStageSaveError(null);
+    setStageSaveSuccess(true);
+    sound.playSuccess();
+    setTimeout(() => setStageSaveSuccess(false), 2200);
+  };
+
+  const handleDiscardStages = () => {
+    sound.playClick();
+    syncStageDraftsFromPolicy(policy);
   };
 
   const handlePolicyNumberChange = (
     field:
-      | 'highRetentionMultiplier'
       | 'masteryRetentionThreshold'
       | 'advanceRetentionThreshold'
       | 'holdRetentionThreshold'
@@ -449,7 +512,9 @@ export default function Settings({
   const handleResetDefaultPolicy = () => {
     sound.playClick();
     setSuggestError(null);
-    setPolicy(resetRevisionPolicy());
+    const reset = resetRevisionPolicy();
+    setPolicy(reset);
+    syncStageDraftsFromPolicy(reset);
   };
 
   const handleSuggestWithGemini = async () => {
@@ -460,6 +525,7 @@ export default function Settings({
     try {
       const suggested = await suggestPolicyWithGemini(policy.targetExamDate);
       setPolicy(suggested);
+      syncStageDraftsFromPolicy(suggested);
       sound.playSuccess();
     } catch (err: any) {
       sound.playError();
@@ -801,7 +867,7 @@ export default function Settings({
             <AxIcon name="revise" className="w-5 h-5" style={{ color: 'var(--accent-primary)' } as any} />
             <h2 className="text-lg font-bold tracking-tight ax-text">Intervals</h2>
             <span className="px-2.5 py-0.5 rounded-lg ax-accent-pill border font-mono text-[11px] font-semibold tabular-nums">
-              {policy.stages.length} stages
+              {stageDrafts.length} {stageDrafts.length === 1 ? 'stage' : 'stages'}
             </span>
           </div>
 
@@ -884,22 +950,27 @@ export default function Settings({
           </div>
         )}
 
-        {/* Dynamic Variable-Length Stage List (supports any count: 6, 12, 20, up to 50 stages) */}
+        {/* Dynamic Variable-Length Stage List (supports 1 to MAX_POLICY_STAGES stages; validates only on Save) */}
         <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2.5">
-          {policy.stages.map((days, idx) => {
-            const isMastery = idx === policy.stages.length - 1;
+          {stageDrafts.map((draftVal, idx) => {
+            const isMastery = idx === stageDrafts.length - 1;
             const isFirst = idx === 0;
             const isResetTarget = idx === policy.lowRetentionResetStage;
+            const fieldError = stageErrors[idx];
             return (
               <div
                 key={`stage-${idx}`}
                 className="group p-3 rounded-xl border flex flex-col items-center text-center relative axion-surface-l2"
                 style={{
-                  borderColor: isMastery || isFirst ? 'var(--border-tint)' : undefined,
-                  backgroundColor: isMastery ? 'var(--accent-soft)' : undefined
+                  borderColor: fieldError
+                    ? 'rgba(244, 63, 94, 0.7)'
+                    : isMastery || isFirst
+                    ? 'var(--border-tint)'
+                    : undefined,
+                  backgroundColor: isMastery && !fieldError ? 'var(--accent-soft)' : undefined
                 }}
               >
-                {policy.stages.length > 3 && (
+                {stageDrafts.length > MIN_POLICY_STAGES && (
                   <button
                     type="button"
                     onClick={() => handleRemoveStage(idx)}
@@ -912,9 +983,15 @@ export default function Settings({
 
                 <span
                   className={`text-[10px] font-mono uppercase tracking-wider mb-1 ${
-                    isResetTarget ? 'ax-status-amber' : isMastery ? '' : 'ax-text-muted'
+                    fieldError
+                      ? 'ax-status-rose'
+                      : isResetTarget
+                      ? 'ax-status-amber'
+                      : isMastery
+                      ? ''
+                      : 'ax-text-muted'
                   }`}
-                  style={isMastery ? { color: 'var(--accent-primary)', fontWeight: 600 } : undefined}
+                  style={isMastery && !fieldError ? { color: 'var(--accent-primary)', fontWeight: 600 } : undefined}
                 >
                   Stage {idx + 1}
                 </span>
@@ -922,27 +999,34 @@ export default function Settings({
                 <div className="flex items-baseline justify-center gap-1">
                   <span className="text-[11px] font-mono ax-text-muted">Day</span>
                   <input
-                    type="number"
-                    min={1}
-                    max={MAX_STAGE_INTERVAL_DAYS}
-                    value={days}
-                    onChange={e => handleStageDayChange(idx, e.target.value)}
-                    className="w-14 bg-transparent text-center font-mono text-base font-bold outline-none border-b border-transparent tabular-nums ax-text"
-                    style={isMastery ? { color: 'var(--accent-primary)' } : undefined}
+                    type="text"
+                    inputMode="numeric"
+                    value={draftVal}
+                    placeholder="—"
+                    aria-label={`Stage ${idx + 1} interval days`}
+                    onChange={e => handleStageDraftChange(idx, e.target.value)}
+                    className="w-14 bg-transparent text-center font-mono text-base font-bold outline-none border-b border-transparent focus:border-[var(--accent-primary)] tabular-nums ax-text"
+                    style={isMastery && !fieldError ? { color: 'var(--accent-primary)' } : undefined}
                   />
                 </div>
 
-                <div
-                  className="mt-2 w-full h-1 rounded-full"
-                  style={{
-                    backgroundColor: isMastery || isFirst ? 'var(--accent-primary)' : 'var(--border-glass)'
-                  }}
-                />
+                {fieldError ? (
+                  <span className="mt-1.5 text-[10px] font-mono ax-status-rose leading-tight">
+                    {fieldError}
+                  </span>
+                ) : (
+                  <div
+                    className="mt-2 w-full h-1 rounded-full"
+                    style={{
+                      backgroundColor: isMastery || isFirst ? 'var(--accent-primary)' : 'var(--border-glass)'
+                    }}
+                  />
+                )}
               </div>
             );
           })}
 
-          {policy.stages.length < MAX_POLICY_STAGES && (
+          {stageDrafts.length < MAX_POLICY_STAGES && (
             <button
               type="button"
               onClick={handleAddStage}
@@ -953,6 +1037,41 @@ export default function Settings({
             </button>
           )}
         </div>
+
+        {(stagesDirty || stageSaveError || stageSaveSuccess) && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl axion-surface-l2 border ax-border-glass">
+            <div className="text-xs font-mono">
+              {stageSaveError ? (
+                <span className="ax-status-rose">{stageSaveError}</span>
+              ) : stageSaveSuccess ? (
+                <span className="ax-status-emerald">Stages saved.</span>
+              ) : (
+                <span className="ax-status-amber">
+                  Unsaved stage edits ({stageDrafts.length} {stageDrafts.length === 1 ? 'stage' : 'stages'})
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {stagesDirty && (
+                <button
+                  type="button"
+                  onClick={handleDiscardStages}
+                  className="ax-tap px-3 py-1.5 rounded-lg text-xs font-mono ax-well-chip cursor-pointer"
+                >
+                  Discard
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleSaveStages}
+                className="ax-tap px-3.5 py-1.5 rounded-lg text-xs font-semibold ax-accent-btn border cursor-pointer"
+              >
+                Save Stages
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* All Linked Revision Engine Parameters */}
         <div className="flex flex-col gap-3 pt-1">
@@ -1016,7 +1135,7 @@ export default function Settings({
                 Fragile Score
               </span>
               <div className="flex items-baseline gap-1">
-                <span className="text-[11px] font-mono ax-text-muted">≤</span>
+                <span className="text-[11px] font-mono ax-text-muted">&lt;</span>
                 <input
                   type="number"
                   min={1}
@@ -1030,24 +1149,7 @@ export default function Settings({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-            <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
-              <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">
-                High Bonus
-              </span>
-              <div className="flex items-baseline gap-1">
-                <input
-                  type="number"
-                  min={1}
-                  max={2.5}
-                  step={0.05}
-                  value={policy.highRetentionMultiplier}
-                  onChange={e => handlePolicyNumberChange('highRetentionMultiplier', e.target.value)}
-                  className="w-12 bg-transparent text-right font-mono text-sm font-bold ax-status-emerald outline-none border-b border-transparent tabular-nums"
-                />
-                <span className="text-[11px] font-mono ax-text-muted">×</span>
-              </div>
-            </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
 
             <div className="axion-surface-l2 p-3.5 flex items-center justify-between gap-2">
               <span className="text-[11px] font-mono uppercase tracking-wider ax-text-muted">

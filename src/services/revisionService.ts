@@ -70,7 +70,7 @@ export function getTomorrowDateString(todayStr: string): string {
 
 /**
  * Exam-Date-Aware Dynamic Spaced Repetition Interval Engine
- * Reads the active Firestore policy (variable stages, highRetentionMultiplier,
+ * Reads the active Firestore policy (variable stages,
  * lowRetentionResetStage, preExamCompressionDays, preExamMaxInterval, targetExamDate).
  */
 export function calculateNextReview(
@@ -212,12 +212,17 @@ export async function rescheduleRevisionToTomorrow(
   };
 
   const slipped = handleMissedSession(item, todayStr);
+  const policy = getIntervalSettings();
+  const clampedDueDate =
+    /^\d{4}-\d{2}-\d{2}$/.test(policy.targetExamDate) && slipped.dueDate > policy.targetExamDate
+      ? policy.targetExamDate
+      : slipped.dueDate;
 
   const updatedLatest: LogItem = normalizeLogRecord({
     ...latest,
     timestamp: Date.now(),
     retentionScore: slipped.intervalDays > 1 ? Math.max(7, lastScore) : Math.max(4, lastScore),
-    nextReviewDate: slipped.dueDate
+    nextReviewDate: clampedDueDate
   });
 
   await saveStudyLog(updatedLatest);
@@ -485,6 +490,7 @@ export interface RevisionTopicGroup {
   stageIndex: number;
   totalStages: number;
   isCompressed?: boolean;
+  hasPendingErrorCorrection?: boolean;
   daysUntilExam?: number;
   streak: number;
   totalStudyMins: number;
@@ -590,6 +596,7 @@ export function buildRevisionTopicGroups(
       stageIndex: adaptive.stageIndex,
       totalStages: adaptive.totalStages,
       isCompressed: adaptive.isCompressed,
+      hasPendingErrorCorrection: adaptive.hasPendingErrorCorrection,
       daysUntilExam: adaptive.daysUntilExam,
       streak: summary.retrievalStreak || summary.history.length,
       totalStudyMins,

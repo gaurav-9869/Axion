@@ -406,6 +406,11 @@ export default function Revision({
                       {session.retentionScore}/10
                     </span>
                   ) : null}
+                  {session.majorConceptualError ? (
+                    <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 ax-status-rose font-semibold">
+                      Major Concept Error
+                    </span>
+                  ) : null}
                 </div>
 
                 {(session.notes || session.frictionAnalysis) && (
@@ -818,6 +823,11 @@ export default function Revision({
                         <span className="px-2 py-0.5 rounded ax-well-chip ax-status-sky font-semibold">
                           Stage {group.stageIndex + 1}/{group.totalStages}
                         </span>
+                        {group.hasPendingErrorCorrection && (
+                          <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 ax-status-rose font-semibold">
+                            Corrective Review
+                          </span>
+                        )}
                         {group.isCompressed && (
                           <span className="px-2 py-0.5 rounded ax-well-chip ax-status-amber font-semibold">
                             Final Stretch

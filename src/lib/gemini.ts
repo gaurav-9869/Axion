@@ -112,19 +112,15 @@ const SPACED_REPETITION_V1BETA_SCHEMA = {
     stages: {
       type: 'ARRAY',
       items: { type: 'INTEGER' },
-      description: 'Strictly increasing array of positive integer interval days (any optimal count from 4 up to 30+ stages) scaled to daysUntilExam and student retention.'
-    },
-    highRetentionMultiplier: {
-      type: 'NUMBER',
-      description: 'Multiplier between 1.05 and 2.0 applied when retention >= masteryRetentionThreshold.'
+      description: 'Strictly increasing array of positive integer interval days (any optimal count from 1 up to 30+ stages) scaled to daysUntilExam and student retention.'
     },
     masteryRetentionThreshold: {
       type: 'NUMBER',
-      description: 'Score out of 10 (8.5 to 9.5) triggering mastery skip and highRetentionMultiplier.'
+      description: 'Score out of 10 (8.5 to 9.5) triggering mastery stage skip (+masteryStageSkip stages).'
     },
     advanceRetentionThreshold: {
       type: 'NUMBER',
-      description: 'Score out of 10 (7.0 to 8.0) triggering +1 stage advancement.'
+      description: 'Score out of 10 (7.5 to 8.5) triggering +1 stage advancement.'
     },
     holdRetentionThreshold: {
       type: 'NUMBER',
@@ -132,7 +128,7 @@ const SPACED_REPETITION_V1BETA_SCHEMA = {
     },
     fragileRetentionThreshold: {
       type: 'NUMBER',
-      description: 'Score out of 10 (3.0 to 4.5) at or below which recall resets to lowRetentionResetStage.'
+      description: 'Score out of 10 (3.0 to 4.5) below which recall resets to lowRetentionResetStage.'
     },
     masteryStageSkip: {
       type: 'INTEGER',
@@ -144,7 +140,7 @@ const SPACED_REPETITION_V1BETA_SCHEMA = {
     },
     lowRetentionResetStage: {
       type: 'INTEGER',
-      description: '0-indexed stage to reset to on fragile recall.'
+      description: '0-indexed stage to reset to on very weak recall.'
     },
     preExamCompressionDays: {
       type: 'INTEGER',
@@ -152,7 +148,7 @@ const SPACED_REPETITION_V1BETA_SCHEMA = {
     },
     preExamMaxInterval: {
       type: 'INTEGER',
-      description: 'Maximum interval days allowed during pre-exam compression.'
+      description: 'Maximum interval days allowed during final stretch.'
     },
     rationale: {
       type: 'STRING',
@@ -161,7 +157,6 @@ const SPACED_REPETITION_V1BETA_SCHEMA = {
   },
   required: [
     'stages',
-    'highRetentionMultiplier',
     'masteryRetentionThreshold',
     'advanceRetentionThreshold',
     'holdRetentionThreshold',

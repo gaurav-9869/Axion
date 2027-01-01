@@ -13,18 +13,18 @@ export interface IntervalStep {
 }
 
 export interface SpacedRepetitionPolicy {
+  policyVersion?: number;
   targetExamDate: string; // YYYY-MM-DD (default: 2028-05-01)
-  stages: number[]; // Variable-length stages (3 to 50+ stages, strictly increasing days)
-  highRetentionMultiplier: number; // Applied on mastery recall (>= masteryRetentionThreshold), e.g. 1.35
-  masteryRetentionThreshold: number; // Score >= this triggers mastery skip + highRetentionMultiplier (default: 9.0)
-  advanceRetentionThreshold: number; // Score >= this advances 1 stage (default: 7.5)
-  holdRetentionThreshold: number; // Score >= this holds current stage; below drops stages (default: 6.0)
-  fragileRetentionThreshold: number; // Score <= this resets directly to lowRetentionResetStage (default: 3.5)
+  stages: number[]; // Variable-length stages (1+ stages, strictly increasing positive integer days)
+  masteryRetentionThreshold: number; // Score >= this triggers mastery skip (+masteryStageSkip, default: 9)
+  advanceRetentionThreshold: number; // Score >= this advances 1 stage (default: 8)
+  holdRetentionThreshold: number; // Score >= this holds current stage; below drops stages (default: 6)
+  fragileRetentionThreshold: number; // Score >= this (and < hold) drops weakRetentionDropStages; score < this resets to lowRetentionResetStage (default: 4)
   masteryStageSkip: number; // Stages advanced on mastery recall (1 to 3, default: 2)
-  weakRetentionDropStages: number; // Stages dropped on weak recall (fragile < score < hold, default: 1)
-  lowRetentionResetStage: number; // 0-indexed stage to reset to on fragile recall (default: 0)
-  preExamCompressionDays: number; // Days before exam when final-stretch compression activates (default: 60)
-  preExamMaxInterval: number; // Max interval days allowed inside final-stretch window (default: 14)
+  weakRetentionDropStages: number; // Stages dropped on weak recall (fragile <= score < hold, default: 1)
+  lowRetentionResetStage: number; // 0-indexed stage to reset to on very weak recall (< fragile, default: 0)
+  preExamCompressionDays: number; // Days before exam when final-stretch window activates (default: 90)
+  preExamMaxInterval: number; // Max interval days allowed inside final-stretch window / crossing boundary (default: 14)
   geminiRationale?: string; // Explanation returned by Gemini for the generated schedule
   lastGeneratedAt?: number; // Timestamp when Gemini generated this policy
   updatedAt?: number;
@@ -36,27 +36,31 @@ export interface IntervalSettings extends SpacedRepetitionPolicy {
 
 export const POLICY_STORAGE_KEY = 'axion_revision_policy_v3';
 export const LEGACY_INTERVALS_STORAGE_KEY = 'axion_revision_intervals_v2';
+export const POLICY_SCHEMA_VERSION = 2;
 
-export const MAX_POLICY_STAGES = 50;
+export const MIN_POLICY_STAGES = 1;
+export const MAX_POLICY_STAGES = 100;
 export const MAX_STAGE_INTERVAL_DAYS = 730;
 
 export const DEFAULT_TARGET_EXAM_DATE = '2028-05-01';
-export const DEFAULT_STAGES: number[] = [1, 3, 7, 15, 30, 60, 120, 180];
-export const DEFAULT_HIGH_RETENTION_MULTIPLIER = 1.35;
-export const DEFAULT_MASTERY_RETENTION_THRESHOLD = 9.0;
-export const DEFAULT_ADVANCE_RETENTION_THRESHOLD = 7.5;
-export const DEFAULT_HOLD_RETENTION_THRESHOLD = 6.0;
-export const DEFAULT_FRAGILE_RETENTION_THRESHOLD = 3.5;
+export const LEGACY_DEFAULT_STAGES: number[] = [1, 3, 7, 15, 30, 60, 120, 180];
+export const DEFAULT_STAGES: number[] = [
+  1, 3, 7, 14, 21, 30, 42, 56, 75, 100, 130, 165, 205, 250, 300
+];
+export const DEFAULT_MASTERY_RETENTION_THRESHOLD = 9;
+export const DEFAULT_ADVANCE_RETENTION_THRESHOLD = 8;
+export const DEFAULT_HOLD_RETENTION_THRESHOLD = 6;
+export const DEFAULT_FRAGILE_RETENTION_THRESHOLD = 4;
 export const DEFAULT_MASTERY_STAGE_SKIP = 2;
 export const DEFAULT_WEAK_RETENTION_DROP_STAGES = 1;
 export const DEFAULT_LOW_RETENTION_RESET_STAGE = 0;
-export const DEFAULT_PRE_EXAM_COMPRESSION_DAYS = 60;
+export const DEFAULT_PRE_EXAM_COMPRESSION_DAYS = 90;
 export const DEFAULT_PRE_EXAM_MAX_INTERVAL = 14;
 
 export const DEFAULT_POLICY: SpacedRepetitionPolicy = {
+  policyVersion: POLICY_SCHEMA_VERSION,
   targetExamDate: DEFAULT_TARGET_EXAM_DATE,
   stages: [...DEFAULT_STAGES],
-  highRetentionMultiplier: DEFAULT_HIGH_RETENTION_MULTIPLIER,
   masteryRetentionThreshold: DEFAULT_MASTERY_RETENTION_THRESHOLD,
   advanceRetentionThreshold: DEFAULT_ADVANCE_RETENTION_THRESHOLD,
   holdRetentionThreshold: DEFAULT_HOLD_RETENTION_THRESHOLD,
@@ -133,25 +137,148 @@ function roundTenth(val: number): number {
   return Math.round(val * 10) / 10;
 }
 
+function arraysEqual(a: number[], b: number[]): boolean {
+  return a.length === b.length && a.every((v, idx) => v === b[idx]);
+}
+
+export interface StageValidationResult {
+  valid: boolean;
+  stages: number[];
+  stageErrors: Record<number, string>;
+  summaryError: string | null;
+}
+
+/**
+ * Pure validation helper for editable stage drafts.
+ * Called explicitly when saving stages — never mutates inputs mid-edit.
+ */
+export function validateStagesDraft(drafts: Array<string | number>): StageValidationResult {
+  const stageErrors: Record<number, string> = {};
+
+  if (!Array.isArray(drafts) || drafts.length < MIN_POLICY_STAGES) {
+    return {
+      valid: false,
+      stages: [],
+      stageErrors,
+      summaryError: `At least ${MIN_POLICY_STAGES} stage is required.`
+    };
+  }
+
+  if (drafts.length > MAX_POLICY_STAGES) {
+    return {
+      valid: false,
+      stages: [],
+      stageErrors,
+      summaryError: `A maximum of ${MAX_POLICY_STAGES} stages is supported.`
+    };
+  }
+
+  const parsed: number[] = [];
+  const seen = new Map<number, number>();
+
+  for (let i = 0; i < drafts.length; i++) {
+    const raw = String(drafts[i] ?? '').trim();
+    if (!raw) {
+      stageErrors[i] = 'Required';
+      continue;
+    }
+    if (!/^-?\d+(\.\d+)?$/.test(raw)) {
+      stageErrors[i] = 'Numbers only';
+      continue;
+    }
+    const num = Number(raw);
+    if (!Number.isFinite(num) || !Number.isInteger(num)) {
+      stageErrors[i] = 'Whole days only';
+      continue;
+    }
+    if (num <= 0) {
+      stageErrors[i] = 'Must be > 0';
+      continue;
+    }
+    if (num > MAX_STAGE_INTERVAL_DAYS) {
+      stageErrors[i] = `Max ${MAX_STAGE_INTERVAL_DAYS}d`;
+      continue;
+    }
+
+    if (seen.has(num)) {
+      stageErrors[i] = 'Duplicate';
+      const firstIdx = seen.get(num)!;
+      if (!stageErrors[firstIdx]) stageErrors[firstIdx] = 'Duplicate';
+      parsed.push(num);
+      continue;
+    }
+    seen.set(num, i);
+
+    if (parsed.length > 0 && i === parsed.length && num <= parsed[parsed.length - 1]) {
+      stageErrors[i] = `Must be > ${parsed[parsed.length - 1]}d`;
+    }
+    parsed.push(num);
+  }
+
+  // Secondary ordering check against the previous valid stage in case an earlier error skipped exact adjacency
+  if (Object.keys(stageErrors).length === 0) {
+    for (let i = 1; i < parsed.length; i++) {
+      if (parsed[i] <= parsed[i - 1]) {
+        stageErrors[i] = `Must be > ${parsed[i - 1]}d`;
+      }
+    }
+  }
+
+  const errorIndices = Object.keys(stageErrors).map(Number).sort((a, b) => a - b);
+  if (errorIndices.length > 0) {
+    const firstIdx = errorIndices[0];
+    return {
+      valid: false,
+      stages: [],
+      stageErrors,
+      summaryError: `Stage ${firstIdx + 1}: ${stageErrors[firstIdx]}. Intervals must be positive, unique, and strictly increasing.`
+    };
+  }
+
+  return {
+    valid: true,
+    stages: parsed,
+    stageErrors: {},
+    summaryError: null
+  };
+}
+
 /**
  * Sanitizes and clamps any partial policy payload into a valid SpacedRepetitionPolicy.
- * Supports up to MAX_POLICY_STAGES (50) stages without arbitrary 12/16-stage truncation.
+ * Supports 1..MAX_POLICY_STAGES stages without forcing a 3-stage minimum or overwriting valid custom ladders.
+ * Safely migrates untouched legacy v1 defaults to v2 defaults on first load.
  */
 export function normalizePolicy(
-  raw?: Partial<SpacedRepetitionPolicy & { cycles?: number[] }> | null
+  raw?: Partial<SpacedRepetitionPolicy & { cycles?: number[]; highRetentionMultiplier?: number }> | null
 ): IntervalSettings {
-  const rawStages =
+  const isLegacyVersion =
+    raw !== null &&
+    raw !== undefined &&
+    (typeof raw.policyVersion !== 'number' || raw.policyVersion < POLICY_SCHEMA_VERSION);
+
+  let rawStages =
     Array.isArray(raw?.stages) && raw.stages.length > 0
       ? raw.stages
       : Array.isArray(raw?.cycles) && raw.cycles.length > 0
       ? raw.cycles
       : DEFAULT_STAGES;
 
-  const cleanedStages = rawStages
-    .map(v => Math.max(1, Math.min(MAX_STAGE_INTERVAL_DAYS, Math.round(Number(v) || 1))))
-    .filter((v, idx) => !isNaN(v) && (idx === 0 || v > 0));
+  if (
+    isLegacyVersion &&
+    Array.isArray(rawStages) &&
+    arraysEqual(
+      rawStages.map(v => Math.round(Number(v) || 0)),
+      LEGACY_DEFAULT_STAGES
+    )
+  ) {
+    rawStages = DEFAULT_STAGES;
+  }
 
-  // Ensure strictly increasing sequence (allow 3..50 stages without truncating 20+ stage plans)
+  const cleanedStages = rawStages
+    .map(v => Math.round(Number(v)))
+    .filter(v => Number.isFinite(v) && v >= 1 && v <= MAX_STAGE_INTERVAL_DAYS);
+
+  // Ensure strictly increasing sequence while preserving 1+ stage ladders
   const sortedStages: number[] = [];
   for (const val of cleanedStages.slice(0, MAX_POLICY_STAGES)) {
     const prev = sortedStages.length > 0 ? sortedStages[sortedStages.length - 1] : 0;
@@ -160,20 +287,32 @@ export function normalizePolicy(
       sortedStages.push(nextVal);
     }
   }
-  const finalStages = sortedStages.length >= 3 ? sortedStages : [...DEFAULT_STAGES];
+  const finalStages =
+    sortedStages.length >= MIN_POLICY_STAGES ? sortedStages : [...DEFAULT_STAGES];
 
   const targetExamDate =
     typeof raw?.targetExamDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.targetExamDate)
       ? raw.targetExamDate
       : DEFAULT_TARGET_EXAM_DATE;
 
-  const highRetentionMultiplier = Number.isFinite(Number(raw?.highRetentionMultiplier))
-    ? Math.round(Math.min(2.5, Math.max(1.0, Number(raw!.highRetentionMultiplier))) * 100) / 100
-    : DEFAULT_HIGH_RETENTION_MULTIPLIER;
+  const rawFragile =
+    isLegacyVersion && raw?.fragileRetentionThreshold === 3.5
+      ? DEFAULT_FRAGILE_RETENTION_THRESHOLD
+      : raw?.fragileRetentionThreshold;
 
-  // Enforce ordered retention thresholds: fragile < hold < advance < mastery
-  let fragileRetentionThreshold = Number.isFinite(Number(raw?.fragileRetentionThreshold))
-    ? roundTenth(Math.min(5.5, Math.max(1.0, Number(raw!.fragileRetentionThreshold))))
+  const rawAdvance =
+    isLegacyVersion && raw?.advanceRetentionThreshold === 7.5
+      ? DEFAULT_ADVANCE_RETENTION_THRESHOLD
+      : raw?.advanceRetentionThreshold;
+
+  const rawCompressionDays =
+    isLegacyVersion && raw?.preExamCompressionDays === 60
+      ? DEFAULT_PRE_EXAM_COMPRESSION_DAYS
+      : raw?.preExamCompressionDays;
+
+  // Enforce ordered retention thresholds: 1 <= fragile < hold < advance < mastery <= 10
+  let fragileRetentionThreshold = Number.isFinite(Number(rawFragile))
+    ? roundTenth(Math.min(5.5, Math.max(1.0, Number(rawFragile))))
     : DEFAULT_FRAGILE_RETENTION_THRESHOLD;
 
   let holdRetentionThreshold = Number.isFinite(Number(raw?.holdRetentionThreshold))
@@ -183,8 +322,8 @@ export function normalizePolicy(
     holdRetentionThreshold = roundTenth(Math.min(7.5, fragileRetentionThreshold + 1.0));
   }
 
-  let advanceRetentionThreshold = Number.isFinite(Number(raw?.advanceRetentionThreshold))
-    ? roundTenth(Math.min(9.0, Math.max(5.0, Number(raw!.advanceRetentionThreshold))))
+  let advanceRetentionThreshold = Number.isFinite(Number(rawAdvance))
+    ? roundTenth(Math.min(9.0, Math.max(5.0, Number(rawAdvance))))
     : DEFAULT_ADVANCE_RETENTION_THRESHOLD;
   if (advanceRetentionThreshold <= holdRetentionThreshold + 0.4) {
     advanceRetentionThreshold = roundTenth(Math.min(9.0, holdRetentionThreshold + 1.0));
@@ -212,8 +351,8 @@ export function normalizePolicy(
       )
     : DEFAULT_LOW_RETENTION_RESET_STAGE;
 
-  const preExamCompressionDays = Number.isFinite(Number(raw?.preExamCompressionDays))
-    ? Math.min(365, Math.max(1, Math.round(Number(raw!.preExamCompressionDays))))
+  const preExamCompressionDays = Number.isFinite(Number(rawCompressionDays))
+    ? Math.min(365, Math.max(1, Math.round(Number(rawCompressionDays))))
     : DEFAULT_PRE_EXAM_COMPRESSION_DAYS;
 
   const preExamMaxInterval = Number.isFinite(Number(raw?.preExamMaxInterval))
@@ -226,10 +365,10 @@ export function normalizePolicy(
       : undefined;
 
   return {
+    policyVersion: POLICY_SCHEMA_VERSION,
     targetExamDate,
     stages: finalStages,
     cycles: [...finalStages],
-    highRetentionMultiplier,
     masteryRetentionThreshold,
     advanceRetentionThreshold,
     holdRetentionThreshold,
@@ -247,8 +386,7 @@ export function normalizePolicy(
 
 /**
  * Calibrates a raw/AI-generated policy strictly to the remaining daysUntilExam horizon
- * so max stage intervals, compression window, and max interval all fit cleanly before exam day
- * while preserving the full stage count returned by Gemini (whether 6, 12, 20, or more stages).
+ * while preserving variable stage counts cleanly.
  */
 export function calibratePolicyToHorizon(
   raw: Partial<SpacedRepetitionPolicy & { cycles?: number[] }> | null | undefined,
@@ -272,7 +410,7 @@ export function calibratePolicyToHorizon(
     Math.min(normalized.preExamMaxInterval, preExamCompressionDays, Math.max(1, horizon - 1))
   );
 
-  const maxAllowedStage = Math.max(4, Math.min(MAX_STAGE_INTERVAL_DAYS, horizon - 1));
+  const maxAllowedStage = Math.max(1, Math.min(MAX_STAGE_INTERVAL_DAYS, horizon - 1));
   const rawMax = normalized.stages[normalized.stages.length - 1] || 1;
   let adjustedStages = [...normalized.stages];
 
@@ -287,19 +425,16 @@ export function calibratePolicyToHorizon(
         scaled.push(clamped);
       }
     }
-    if (scaled.length >= 3) {
+    if (scaled.length >= MIN_POLICY_STAGES) {
       adjustedStages = scaled;
     } else {
-      adjustedStages = [
-        1,
-        Math.max(2, Math.min(maxAllowedStage - 1, Math.round(maxAllowedStage * 0.45))),
-        maxAllowedStage
-      ];
+      adjustedStages = [Math.min(1, maxAllowedStage)];
     }
   }
 
   return normalizePolicy({
     ...normalized,
+    policyVersion: POLICY_SCHEMA_VERSION,
     stages: adjustedStages,
     preExamCompressionDays,
     preExamMaxInterval,
@@ -337,11 +472,10 @@ export function loadLocalRevisionPolicy(): IntervalSettings {
         return normalized;
       }
 
-      // Legacy fallback migration from 6-card intervals
       const legacy = localStorage.getItem(LEGACY_INTERVALS_STORAGE_KEY);
       if (legacy) {
         const parsedLegacy = JSON.parse(legacy);
-        if (Array.isArray(parsedLegacy) && parsedLegacy.length >= 3) {
+        if (Array.isArray(parsedLegacy) && parsedLegacy.length >= MIN_POLICY_STAGES) {
           const legacyDays = parsedLegacy.map((item: any) => Number(item?.days ?? item) || 1);
           const normalized = normalizePolicy({ stages: legacyDays });
           inMemoryPolicyCache = normalized;
@@ -366,22 +500,109 @@ export function persistLocalRevisionPolicy(policy: IntervalSettings): void {
   } catch {}
 }
 
+export interface DynamicReviewOptions {
+  majorConceptualError?: boolean;
+  pendingErrorVerification?: boolean;
+}
+
+/**
+ * Applies final-stretch boundary & exam-date capping without altering overdue items into forced exam-eve dumps.
+ * Rules:
+ * 1. Outside final stretch (> preExamCompressionDays): keep normal stage interval when landing before final stretch.
+ * 2. Boundary crossing into final stretch: ensure no chapter crosses into final stretch carrying a review gap > preExamMaxInterval (14d),
+ *    or caps cleanly at the entry of the final stretch when further than preExamMaxInterval out.
+ * 3. Inside final stretch (1..preExamCompressionDays): cap interval at preExamMaxInterval (14d).
+ * 4. Never schedule beyond targetExamDate.
+ */
+export function applyFinalStretchScheduling(
+  rawIntervalDays: number,
+  normalized: IntervalSettings,
+  referenceDateStr: string
+): {
+  nextIntervalDays: number;
+  dueDate: string;
+  daysUntilExam: number;
+  isCompressed: boolean;
+} {
+  let nextIntervalDays = Math.max(1, Math.round(rawIntervalDays));
+  const daysUntilExam = getDaysUntilExam(normalized.targetExamDate, referenceDateStr);
+  let isCompressed = false;
+
+  if (daysUntilExam <= 0) {
+    // Exam day or already past targetExamDate: clamp strictly so dueDate never exceeds targetExamDate
+    return {
+      nextIntervalDays: 0,
+      dueDate: normalized.targetExamDate,
+      daysUntilExam,
+      isCompressed: true
+    };
+  }
+
+  const finalStretchDays = normalized.preExamCompressionDays;
+  const maxFinalGap = normalized.preExamMaxInterval;
+
+  if (daysUntilExam <= finalStretchDays) {
+    // Inside final stretch: cap at preExamMaxInterval (14d) and never beyond targetExamDate
+    const maxBeforeExam = Math.max(1, daysUntilExam >= 2 ? daysUntilExam - 1 : 1);
+    const cap = Math.min(maxFinalGap, maxBeforeExam);
+    if (nextIntervalDays > cap) {
+      nextIntervalDays = Math.max(1, cap);
+      isCompressed = true;
+    } else if (nextIntervalDays >= daysUntilExam) {
+      nextIntervalDays = maxBeforeExam;
+      isCompressed = true;
+    }
+  } else {
+    // Outside final stretch: check whether interval crosses into final stretch
+    const daysUntilFinalStretch = daysUntilExam - finalStretchDays;
+    if (nextIntervalDays > daysUntilFinalStretch) {
+      const boundaryCap = Math.max(daysUntilFinalStretch, maxFinalGap);
+      if (nextIntervalDays > boundaryCap) {
+        nextIntervalDays = Math.max(1, boundaryCap);
+        isCompressed = true;
+      }
+    }
+    if (nextIntervalDays >= daysUntilExam) {
+      nextIntervalDays = daysUntilExam >= 2 ? daysUntilExam - 1 : 1;
+      isCompressed = true;
+    }
+  }
+
+  const computedDue = addDaysToDateStr(referenceDateStr, nextIntervalDays);
+  const dueDate =
+    /^\d{4}-\d{2}-\d{2}$/.test(normalized.targetExamDate) && computedDue > normalized.targetExamDate
+      ? normalized.targetExamDate
+      : computedDue;
+
+  return {
+    nextIntervalDays,
+    dueDate,
+    daysUntilExam,
+    isCompressed
+  };
+}
+
 /**
  * Core dynamic exam-date-aware stage transition & interval computation.
- * Executes ALL parameters configured in Settings > Intervals:
- * - `stages` (variable-length stage day ladder, 3..50 stages)
- * - `masteryRetentionThreshold`, `masteryStageSkip`, `highRetentionMultiplier`
- * - `advanceRetentionThreshold`
- * - `holdRetentionThreshold`
- * - `weakRetentionDropStages`
- * - `fragileRetentionThreshold`, `lowRetentionResetStage`
- * - `targetExamDate`, `preExamCompressionDays`, `preExamMaxInterval`
+ * Recall bands:
+ * - >= masteryRetentionThreshold (9–10): Advance by +masteryStageSkip (default +2)
+ * - >= advanceRetentionThreshold (8): Advance by +1 stage
+ * - >= holdRetentionThreshold (6–7): Hold current stage
+ * - >= fragileRetentionThreshold (4–5): Drop by -weakRetentionDropStages (default -1)
+ * - < fragileRetentionThreshold (1–3): Reset to lowRetentionResetStage (default S1 / index 0)
+ * High Bonus multiplier is removed entirely.
+ * Major conceptual error:
+ * - Holds current stage (never resets automatically to S1, never advances on mastery), sets pendingErrorVerification = true,
+ *   and schedules a prompt corrective review (<= 3 days).
+ * - On corrective verification (pendingErrorVerification = true and no new error): if recall >= hold, clears verification
+ *   and blocks the +2 mastery skip on the verification session itself (max +1 advance); subsequent sessions resume full mastery skip.
  */
 export function computeDynamicNextReview(
   currentStageIndex: number,
   retentionScore: number,
   policy: IntervalSettings = loadLocalRevisionPolicy(),
-  referenceDateStr: string = getLocalDateStr(0)
+  referenceDateStr: string = getLocalDateStr(0),
+  options: DynamicReviewOptions = {}
 ): {
   nextIntervalDays: number;
   nextStageIndex: number;
@@ -389,72 +610,86 @@ export function computeDynamicNextReview(
   dueDate: string;
   daysUntilExam: number;
   isCompressed: boolean;
+  pendingErrorVerification: boolean;
+  blockedMasteryByError: boolean;
 } {
   const normalized = normalizePolicy(policy);
   const stages = normalized.stages;
-  const maxStage = stages.length - 1;
+  const maxStage = Math.max(0, stages.length - 1);
   const safeStage = Math.min(Math.max(0, Math.round(currentStageIndex)), maxStage);
   const resetStage = Math.min(Math.max(0, normalized.lowRetentionResetStage), maxStage);
 
+  const hasNewMajorError = Boolean(options.majorConceptualError);
+  const wasPendingVerification = Boolean(options.pendingErrorVerification);
+
   let nextStageIndex = safeStage;
-  let nextIntervalDays = stages[safeStage];
+  let nextIntervalDays = stages[safeStage] || 1;
+  let pendingErrorVerification = wasPendingVerification;
+  let blockedMasteryByError = false;
 
-  if (retentionScore >= normalized.masteryRetentionThreshold) {
-    // Mastery recall: skip configured stages (+masteryStageSkip) and scale by highRetentionMultiplier
-    nextStageIndex = Math.min(safeStage + normalized.masteryStageSkip, maxStage);
-    nextIntervalDays = Math.max(
-      1,
-      Math.round(stages[nextStageIndex] * normalized.highRetentionMultiplier)
-    );
-  } else if (retentionScore >= normalized.advanceRetentionThreshold) {
-    // Solid recall: advance 1 stage
-    nextStageIndex = Math.min(safeStage + 1, maxStage);
-    nextIntervalDays = Math.max(1, stages[nextStageIndex]);
-  } else if (retentionScore >= normalized.holdRetentionThreshold) {
-    // Moderate recall: hold current stage
+  if (hasNewMajorError) {
+    // Major conceptual error discovered:
+    // - Do NOT automatically reset to S1
+    // - Do NOT allow mastery/stage advancement
+    // - Require corrective review & verification before mastery progression resumes
     nextStageIndex = safeStage;
-    nextIntervalDays = Math.max(1, stages[nextStageIndex]);
-  } else if (retentionScore <= normalized.fragileRetentionThreshold) {
-    // Fragile recall: reset directly to configured lowRetentionResetStage
-    nextStageIndex = resetStage;
-    nextIntervalDays = Math.max(1, stages[nextStageIndex]);
-  } else {
-    // Weak recall (between fragileRetentionThreshold and holdRetentionThreshold):
-    // drop configured weakRetentionDropStages down toward resetStage
-    nextStageIndex = Math.max(resetStage, safeStage - normalized.weakRetentionDropStages);
-    nextIntervalDays = Math.max(1, stages[nextStageIndex]);
-  }
-
-  const daysUntilExam = getDaysUntilExam(normalized.targetExamDate, referenceDateStr);
-  let isCompressed = false;
-
-  if (daysUntilExam > 0) {
-    if (daysUntilExam <= normalized.preExamCompressionDays) {
-      // Final-stretch compression: cap interval to preExamMaxInterval and ensure review before exam day
-      const maxAllowedBeforeExam = Math.max(1, daysUntilExam - 1);
-      const compressedCap = Math.min(normalized.preExamMaxInterval, maxAllowedBeforeExam);
-      if (nextIntervalDays > compressedCap) {
-        nextIntervalDays = Math.max(1, compressedCap);
+    nextIntervalDays = Math.max(1, Math.min(stages[safeStage] || 1, 3));
+    pendingErrorVerification = true;
+    if (retentionScore >= normalized.masteryRetentionThreshold) {
+      blockedMasteryByError = true;
+    }
+  } else if (wasPendingVerification) {
+    if (retentionScore < normalized.holdRetentionThreshold) {
+      // Verification failed: drop or reset per normal recall thresholds, remain pending
+      if (retentionScore < normalized.fragileRetentionThreshold) {
+        nextStageIndex = resetStage;
+      } else {
+        nextStageIndex = Math.max(resetStage, safeStage - normalized.weakRetentionDropStages);
       }
-      isCompressed = true;
-    } else if (nextIntervalDays >= daysUntilExam) {
-      // Outside compression window, still guarantee at least one final review window before exam day
-      const preExamBuffer = Math.min(
-        normalized.preExamMaxInterval,
-        Math.max(2, Math.floor(daysUntilExam * 0.15))
-      );
-      nextIntervalDays = Math.max(1, daysUntilExam - preExamBuffer);
-      isCompressed = true;
+      nextIntervalDays = Math.max(1, stages[nextStageIndex] || 1);
+      pendingErrorVerification = true;
+    } else {
+      // Corrective review verified: clear flag; cap verification step at +1 stage (no +2 mastery skip yet)
+      pendingErrorVerification = false;
+      if (retentionScore >= normalized.advanceRetentionThreshold) {
+        nextStageIndex = Math.min(safeStage + 1, maxStage);
+        if (retentionScore >= normalized.masteryRetentionThreshold) {
+          blockedMasteryByError = true;
+        }
+      } else {
+        nextStageIndex = safeStage;
+      }
+      nextIntervalDays = Math.max(1, stages[nextStageIndex] || 1);
+    }
+  } else {
+    if (retentionScore >= normalized.masteryRetentionThreshold) {
+      nextStageIndex = Math.min(safeStage + normalized.masteryStageSkip, maxStage);
+      nextIntervalDays = Math.max(1, stages[nextStageIndex] || 1);
+    } else if (retentionScore >= normalized.advanceRetentionThreshold) {
+      nextStageIndex = Math.min(safeStage + 1, maxStage);
+      nextIntervalDays = Math.max(1, stages[nextStageIndex] || 1);
+    } else if (retentionScore >= normalized.holdRetentionThreshold) {
+      nextStageIndex = safeStage;
+      nextIntervalDays = Math.max(1, stages[nextStageIndex] || 1);
+    } else if (retentionScore < normalized.fragileRetentionThreshold) {
+      nextStageIndex = resetStage;
+      nextIntervalDays = Math.max(1, stages[nextStageIndex] || 1);
+    } else {
+      nextStageIndex = Math.max(resetStage, safeStage - normalized.weakRetentionDropStages);
+      nextIntervalDays = Math.max(1, stages[nextStageIndex] || 1);
     }
   }
 
-  const dueDate = addDaysToDateStr(referenceDateStr, nextIntervalDays);
+  const scheduled = applyFinalStretchScheduling(nextIntervalDays, normalized, referenceDateStr);
+
   return {
-    nextIntervalDays,
+    nextIntervalDays: scheduled.nextIntervalDays,
     nextStageIndex,
     nextCycleIndex: nextStageIndex,
-    dueDate,
-    daysUntilExam,
-    isCompressed
+    dueDate: scheduled.dueDate,
+    daysUntilExam: scheduled.daysUntilExam,
+    isCompressed: scheduled.isCompressed,
+    pendingErrorVerification,
+    blockedMasteryByError
   };
 }
